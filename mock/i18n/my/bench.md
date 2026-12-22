@@ -1,0 +1,1 @@
+hio_mock ၏ scene ၃ ခုသည် hio ၏ deterministic simulation implementation တွင် ပါဝင်ပြီး ပြင်ပ competitor မရှိသဖြင့် regression baseline အဖြစ် အသုံးပြုနိုင်ပါသည်။ အောက်ပါ ဇယားတွင် host ၁၁ ခုပေါ် အမြန်ဆုံး implementation ၏ median time ကို ဖော်ပြထားပါသည်။

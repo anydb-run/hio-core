@@ -1,0 +1,1 @@
+3 scéin hio_mock a ghlacann páirt ina n-implithe sionaimiseach uathúil hio féin, gan aon chomhoraithe seachtrach, mar sin is féidir iad a úsáid mar bhunlíne athghine; liostaíonn an tábla thíos ama láir na himlithe is tapuile ar 11 óstáin.

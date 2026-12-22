@@ -1,0 +1,1 @@
+3 scenarija u hio_mock implementirani su hio-ovom vlastitom determinističkom simulacijom, bez vanjskih konkurenata, te mogu poslužiti kao bazu za regresijsko testiranje; donja tablica navodi medijansko trajanje najbrže implementacije na 11 domaćina.

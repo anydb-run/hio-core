@@ -1,0 +1,1 @@
+Die 3 scenario's van hio_mock word deur hio se eie deterministiese simulasie-implementasie hanteer, sonder eksterne mededingers, en kan as regressietekening dien; die tabel hieronder wys die mediane tydsduur van die vinnigste implementasie op 11 gashere.

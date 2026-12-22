@@ -1,0 +1,1 @@
+Dar 3 senerijoi hio_mock andora simulation-i deterministikii xuddi hio shirkat dorand; rahoibat-i xarizj neand, in barои binoi regression istifo shuda metavad; jadvali zir mediana-i sarfshuda vaqt barои tez-tarin amalkaror dar 11 mizbordi niшон медиҳад.

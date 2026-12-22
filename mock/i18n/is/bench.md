@@ -1,0 +1,1 @@
+Þrjú scenaríu hio_mock eru meðhöndluð með eigin ákveðinni hermun hio, án ytri keppandanna, og henta sem endurgreiningarskammt; töflun hér fyrir neðan sýnir miðgildis tíma hraðvægstu upphæfingar á 11 vélum.

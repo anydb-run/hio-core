@@ -1,0 +1,1 @@
+hio_mock-un 3 ssenarisi hio-nun öz müəyyənlikli simulyasiya implementasiyası ilə örtülür, xarici rəqib yoxdur, reqressiya bazası kimi istifadə edilə bilər; aşağıdakı cədvəldə 11 hostda ən sürətli implementasiyanın median müddəti göstərilir.

@@ -1,0 +1,1 @@
+Os 3 cenarios de hio_mock están realizados pola simulación determinística do propio hio, sen competencia externa, polo que poden servir como liña base de regresión; a táboa seguinte amosa o tempo de execución mediano da implementación máis rápida en 11 máquinas.

@@ -1,0 +1,1 @@
+Les 3 scénarios de hio_mock sont couverts par la simulation déterministe de hio lui-même, sans concurrent externe, et peuvent servir de ligne de base de régression ; le tableau ci-dessous liste le temps médian de l'implémentation la plus rapide sur 11 hôtes.

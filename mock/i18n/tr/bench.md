@@ -1,0 +1,1 @@
+hio_mock'un 3 senaryosu, hio'nun kendi deterministik simülasyon uygulamasıyla sağlanmakta olup dış rakip bulunmamaktadır, regresyon tabanı olarak kullanılabilir; aşağıdaki tabloda 11 ana makinede en hızlı uygulamanın ortanca çalışma süresi listelenmiştir.

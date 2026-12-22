@@ -1,0 +1,1 @@
+De 3 scenario's van hio_mock worden gerealiseerd door de eigen deterministische simulatie-implementatie van hio, zonder externe concurrentie, en kunnen dienen als regressiebaseline; de onderstaande tabel toont de mediaantijd van de snelste implementatie op 11 hosts.

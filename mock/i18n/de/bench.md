@@ -1,0 +1,1 @@
+Die 3 Szenarien von hio_mock werden von der deterministischen Simulation von hio selbst realisiert, ohne externe Konkurrenzprodukte, und eignen sich als Regressionsbaseline; die nachstehende Tabelle listet die Medianlaufzeit der schnellsten Implementierung auf 11 Hosts auf.

@@ -1,0 +1,1 @@
+3 kịch bản của hio_mock do mô phỏng xác định của chính hio đảm nhận, không có đối thủ cạnh tranh bên ngoài, có thể dùng làm đường cơ sở hồi quy; bảng dưới đây liệt kê thời gian trung vị của triển khai nhanh nhất trên 11 máy chủ.

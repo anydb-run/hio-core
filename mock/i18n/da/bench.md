@@ -1,0 +1,1 @@
+De 3 scenarier i hio_mock håndteres af hioms egen deterministiske simulationsimplementering, uden eksterne konkurrenter, og kan fungere som regressionsbaseline; tabellen nedenfor viser mediantiden for den hurtigste implementering på 11 værter.

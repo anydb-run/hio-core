@@ -1,0 +1,1 @@
+3 scenariusze hio_mock realizowane są przez własną deterministyczną symulację hio – bez zewnętrznych porównywalnych implementacji – i mogą służyć jako baza do testów regresyjnych; poniższa tabela przedstawia medianę czasu wykonania najszybszej implementacji na 11 hostach.

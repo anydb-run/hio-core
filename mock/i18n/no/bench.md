@@ -1,0 +1,1 @@
+De 3 scenarioene i hio_mock er implementert med hios egen deterministiske simulering, uten eksterne konkurrenter, og kan brukes som regressjonsbaseline; tabellen nedenfor viser median tid for den raskeste implementeringen på 11 verter.

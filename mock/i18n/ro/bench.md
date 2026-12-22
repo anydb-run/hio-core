@@ -1,0 +1,1 @@
+Cele 3 scenarii din hio_mock sunt implementate de propria simulare deterministă a hio, fără competitori externi, și pot servi ca bază de regresie; tabelul de mai jos prezintă timpul median de execuție al celor mai rapide implementări pe 11 gazde.

@@ -1,0 +1,1 @@
+Los 3 escenarios de hio_mock involucran la implementación de simulación determinista de hio, sin competidores externos, y pueden servir como línea base de regresión; la siguiente tabla muestra el tiempo mediano de la implementación más rápida en 11 hosts.

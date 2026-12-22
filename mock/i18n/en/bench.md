@@ -1,0 +1,1 @@
+The 3 scenarios of hio_mock are covered by hio's own deterministic simulation with no external competitors, making it suitable as a regression baseline; the table below lists the median latency of the fastest implementation across 11 hosts.

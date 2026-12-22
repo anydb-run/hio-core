@@ -1,0 +1,1 @@
+3 skenario hio_mock ditangani oleh implementasi simulasi deterministik hio itu sendiri, tanpa kompetitor eksternal, dan dapat berfungsi sebagai baseline regresi; tabel di bawah menampilkan waktu median implementasi tercepat pada 11 host.

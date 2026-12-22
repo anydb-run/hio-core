@@ -1,0 +1,1 @@
+hio_mock 3 scénóját a hio saját determinisztikus szimulációs megvalósítása biztosítja, külső versenytárs nélkül, így regressziós referenciaként használható; az alábbi táblázat a 11 gazdagépen a leggyorsabb megvalósítás median időtartamát mutatja.

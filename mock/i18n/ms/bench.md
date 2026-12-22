@@ -1,0 +1,1 @@
+3 senario hio_mock melibatkan implementasi simulasi deterministik hio sendiri, tiada pesaing luar, boleh digunakan sebagai garisan asas regresi; jadual di bawah menguraikan masa median bagi pelaksanaan terpantas pada 11 pelayan.

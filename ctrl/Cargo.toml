@@ -1,0 +1,55 @@
+
+[package]
+version = "0.1.1"
+readme = "README.md"
+name = "hio_ctrl"
+description = "Single-core async control primitives for hio: jittered exponential backoff, sliding-window rate limiter, deadline checks, single-flight coalescing, and racing a future against an abort signal and a deadline"
+keywords = ["async", "backoff", "rate-limit", "singleflight", "single-threaded"]
+categories = ["asynchronous", "concurrency"]
+
+[package.edition]
+workspace = true
+
+[package.rust-version]
+workspace = true
+
+[package.license]
+workspace = true
+
+[package.repository]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+
+[dependencies]
+fastrand = "2.5.0"
+ihash = "0.3.0"
+thiserror = "2.0.21"
+
+[dependencies.hio_exec]
+path = "../exec"
+version = "0.2.4"
+
+[dependencies.hio_sync]
+path = "../sync"
+version = "0.2.2"
+
+[dev-dependencies.hio_mock]
+path = "../mock"
+version = "0.2.1"
+
+[dev-dependencies.hio_trait]
+path = "../trait"
+version = "0.2.1"
+
+[dev-dependencies.hio_test_support]
+path = "../test/test_support"
+version = "0.1.0"
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "ctrl"
+harness = false

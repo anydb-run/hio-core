@@ -1,0 +1,1 @@
+Tri scenarija hio_mock pokrivaju determinističke simulacije samog hio, bez spoljnih konkurenata, i mogu poslužiti kao regresioni bazni nivo; u tabeli ispod naveden je median trajanja najbrže implementacije na 11 domaćina.

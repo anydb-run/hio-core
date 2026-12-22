@@ -1,0 +1,1 @@
+Mae'r 3 sgên hio_mock yn cael eu darparu gan gyflwyniad simiwlasiwn deddfdarnol hio ei hun, heb gystadleion allanol, ac felly gellir eu defnyddio fel llinell sylfaen ad-dro; mae'r tabl isod yn rhestru amser canolig cyflwyniad cyflyfaf ar 11 gweithgyrchyn.

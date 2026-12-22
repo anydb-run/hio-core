@@ -1,0 +1,1 @@
+3 skenat e hio_mock mbulohen nga implementimi deterministik i vetë hio, pa konkurrentë të jashtëm, dhe mund të shërbejnë si bazë regresioni; tabela më poshtë liston kohën mediane të implementimit më të shpejtë në 11 hostë.

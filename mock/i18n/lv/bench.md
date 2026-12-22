@@ -1,0 +1,1 @@
+hio_mock 3 scenāriji ir realizēti ar hio pašu deterministisko simulāciju, ārēji konkurenti nav, tie var kalpot par regresijas bāzi; apakšējā tabulā uzskaitīts ātrākās implementācijas mediānas laiks 11 hostos.

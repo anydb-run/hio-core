@@ -1,0 +1,1 @@
+3 scenáre hio_mock sú riešené deterministickou simuláciou samotného hio, bez vonkajšej konkurencie, a slúžia ako regresný referenčný základ; tabuľka nižšie uvádza mediánny čas najrýchlejšej implementácie na 11 hostiteľoch.

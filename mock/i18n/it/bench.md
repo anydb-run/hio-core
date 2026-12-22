@@ -1,0 +1,1 @@
+I 3 scenari di hio_mock sono gestiti dalle implementazioni deterministiche della simulazione di hio stesso, senza competitor esterni, e possono fungere da baseline di regressione; la tabella sottostante riporta il tempo mediano dell'implementazione più rapida su 11 host.

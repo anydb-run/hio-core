@@ -1,0 +1,1 @@
+hio_mockin kolme skenaatiota on toteutettu hion oman deterministisen simulaation avulla, ulkoisia kilpailijoita ei ole, joten ne sopivat palautusvertailukohtana; alakuviossa on lueteltu nopeimman toteutuksen mediaanikestot 11 isäntäkoneella.

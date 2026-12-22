@@ -1,0 +1,1 @@
+Els 3 escenaris de hio_mock es gestionen mitjançant la simulació determinista pròpia de hio, sense competidors externs, i poden servir com a línia base de regressió; la taula següent recull el temps medà de la implementació més ràpida en 11 hostes.

@@ -1,0 +1,1 @@
+hio_mock-en 3 eszenatok hio-ren simulazio deterministiko beren inplementazioetan parte hartzen dut; kanpo lehiakiderik ez dago, beraz, regresio-lerro erreferente gisa balio dute; beheko taulan 11 ostaleko gaineko azkarren inplementazioaren erdiguneko denbora agertzen da.

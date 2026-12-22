@@ -1,0 +1,1 @@
+Tha 3 sheisean hio_mock air an cur an gnìomh le siombalachd dhochannmhor hio fhèin, gun chòmhraichean à-muigh, faodaidh iad a bhith na loidhne-bhunas airson tilleadh; tha an clàr gu h-ìosal a' liostachadh ùine mheadhain a' chur an gnìomh as luaithe air 11 chòrdalaichean.

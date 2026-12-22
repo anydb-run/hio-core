@@ -1,0 +1,1 @@
+De tre scenariona för hio_mock hanteras av hios egen deterministiska simuleringsimplementering, utan externa konkurrenter, och kan tjäna som regressionsbaslinje; tabellen nedan anger median exekveringstiden för den snabbaste implementeringen på 11 värdar.

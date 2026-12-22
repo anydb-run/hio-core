@@ -1,0 +1,1 @@
+Dei 3 scenarioa til hio_mock implementerast av hio sine eigne deterministiske simuleringsimplementasjonar, utan eksterne konkurrentar, og kan brukast som regresjonsbasistar; tabellen nedanfor viser median tid for den rasaste implementasjonen på 11 vertar.

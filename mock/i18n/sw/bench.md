@@ -1,0 +1,1 @@
+Mazingira 3 ya hio_mock yanasimuliwa na utendaji wa usimulizi wa hakika wa hio wenyewe, halipo shindani za nje, yanaweza kutumika kama misinga ya marejeo; jadwali hapa chini linataja muda wa wastani wa utendaji wa kasi zaidi kwenye kompyuta 11.

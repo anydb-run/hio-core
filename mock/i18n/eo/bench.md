@@ -1,0 +1,1 @@
+La 3 scenaroj de hio_mock estas traktataj per la propra determinisma simula implemento de hio, sen eksteraj konkurantoj, uzeblaj kiel regresia bazono; la suba tabelo listigas la medianan daŭron de la plej rapida implemento sur 11 gastoj.

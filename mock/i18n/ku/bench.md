@@ -1,0 +1,1 @@
+3 senaryoyên hio_mock bi şiklên simulasyona dîstînkî ya xweya hio têne pêk anîn, hevserekê derveyî tune ye û wek bengha vegerînê kar dikin; tabloya jêrîn dema navîn a herî bilez li ser 11 pergalên xebatê lîsteyê nîşan dide.

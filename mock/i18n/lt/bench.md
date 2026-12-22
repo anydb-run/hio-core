@@ -1,0 +1,1 @@
+Trai hio_mock scenarijai realizuojami per hio pačio deterministinį modeliavimą, išorinių konkurentų nėra, todėl juos galima naudoti kaip regresijos atskaitos tašką; žemiau esančioje lentelėje pateikiamas greičiausios realizacijos medianinis vykdymo laikas 11 mazgų.

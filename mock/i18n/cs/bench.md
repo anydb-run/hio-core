@@ -1,0 +1,1 @@
+3 scénáře hio_mock jsou implementovány pomocí deterministické simulace samotného hio; neexistují externí konkurenti, lze je tedy použít jako regresní základnu; níže uvedená tabulka uvádí mediální dobu trvání nejrychlejší implementace na 11 hostitelích.

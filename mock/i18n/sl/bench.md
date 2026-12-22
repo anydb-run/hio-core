@@ -1,0 +1,1 @@
+3 scenarija hio_mock so izvedeni s pomočjo lastne deterministične simulacije hio, brez zunanjih tekmecev, in so primerni kot regresijska referenčna vrednost; spodnja tabela prikazuje mediansko trajanje najhitrejše izvedbe na 11 gostiteljih.

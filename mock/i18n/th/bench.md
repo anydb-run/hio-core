@@ -1,0 +1,1 @@
+3 สถานการณ์ของ hio_mock ดำเนินการโดย implementation จำลองแบบ deterministic ของ hio เอง ไม่มีคู่แข่งภายนอก สามารถใช้เป็น baseline สำหรับ regression ได้; ตารางด้านล่างแสดงค่า median ของเวลาที่ใช้ของ implementation ที่เร็วที่สุดบนโฮสต์ 11 เครื่อง.

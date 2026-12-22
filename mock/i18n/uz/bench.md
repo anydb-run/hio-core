@@ -1,0 +1,1 @@
+hio_mock ning 3 ta ssenariysi hio o'zining deterministik simulyatsiya amaliyoti ishtirokida amalga oshiriladi, tashqi raqobatchilar mavjud emas va regressiya bazasi sifatida ishlatish mumkin; pastdagi jadvalda 11 ta xostda eng tez amaliyotning mediana vaqti keltirilgan.

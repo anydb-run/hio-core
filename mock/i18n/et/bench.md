@@ -1,0 +1,1 @@
+hio_mocki 3 stsenaariumi realiseeritakse hio enda deterministliku simulatsiooni kaudu, ilma väliste konkurentideta, mistõttu neid saab kasutada regressioonibaasina; allpool olev tabelis on toodud kiireima realiseerimise mediaannaeg 11 peamegel.

@@ -1,0 +1,1 @@
+Ang 3 na eksena ng hio_mock ay ginagawa ng deteterministikong simulasyon ng hio mismo, walang external na kompetitor, kaya maaaring maging baseline para sa regression; sa ibaba ay nakatala ang gitnang oras ng pinakamabilis na implementation sa 11 na host.
