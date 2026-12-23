@@ -48,7 +48,7 @@ version = "0.101.0"
 features = ["Win32_System_Memory"]
 
 [dev-dependencies]
-ihash = "0.3.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 
 [dev-dependencies.hio_test_support]
 path = "../test/test_support"

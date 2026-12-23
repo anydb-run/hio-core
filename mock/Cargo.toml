@@ -26,7 +26,7 @@ default = []
 idle = ["hio_trait/idle", "hio_slab/idle"]
 
 [dependencies]
-ihash = "0.3.0"
+ihash = { version = "0.3.1", path = "../../../alg/hash/ihash" }
 hio_queue = { version = "0.2.2", path = "../queue" }
 
 [dependencies.hio_trait]
