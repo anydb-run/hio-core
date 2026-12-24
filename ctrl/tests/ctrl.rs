@@ -256,3 +256,41 @@ fn deadline_check_and_nonzero_clamps_work_consistently() {
   assert_eq!(min_nonzero_3(0, 30, 10), 10);
   assert_eq!(min_nonzero_4(50, 0, 20, 40), 20);
 }
+
+#[test]
+fn window_rate_limiter_bounds_keys_evicts_lru_and_promotes_overflow() {
+  let mut zero_cap = WindowRateLimiter::<u64>::with_max_keys(2, Duration::from_secs(1), 0);
+  assert_eq!(zero_cap.max_keys(), 0);
+  assert!(!zero_cap.allow(1, 0));
+  assert!(zero_cap.is_empty());
+
+  let mut lim = WindowRateLimiter::<u64>::with_max_keys(2, Duration::from_secs(10), 1024);
+  assert_eq!(lim.max_keys(), 1024);
+  for k in 0_u64..100_000 {
+    assert!(lim.allow(k, k));
+    assert!(lim.len() <= 1024);
+  }
+  assert_eq!(lim.len(), 1024);
+  assert_eq!(lim.count(&0, 100_000), 0);
+  assert_eq!(lim.count(&99_999, 100_000), 1);
+
+  // Touching an older key keeps it ahead of cold entries during O(1) eviction.
+  let mut lru = WindowRateLimiter::<u32>::with_max_keys(2, Duration::from_secs(10), 2);
+  assert!(lru.allow(1, 0));
+  assert!(lru.allow(2, 0));
+  assert!(lru.allow(1, 1));
+  assert!(lru.allow(3, 2));
+  assert_eq!(lru.count(&1, 2), 2);
+  assert_eq!(lru.count(&2, 2), 0);
+  assert_eq!(lru.count(&3, 2), 1);
+
+  // Single key bursting past inline storage promotes cleanly without losing exact counts.
+  let mut burst = WindowRateLimiter::<u32>::with_max_keys(20, Duration::from_nanos(100), 8);
+  for ts in 0_u64..20 {
+    assert!(burst.allow(9, ts));
+  }
+  assert!(!burst.allow(9, 20));
+  assert_eq!(burst.count(&9, 99), 20);
+  assert!(burst.allow(9, 100));
+  assert_eq!(burst.count(&9, 100), 20);
+}
