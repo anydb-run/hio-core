@@ -1,4 +1,4 @@
-//! Heap buffer whose data address is 4KB aligned, for direct I/O.
+//! Heap buffer whose data address is aligned for direct I/O.
 
 use alloc::alloc::{Layout, alloc, alloc_zeroed, dealloc, handle_alloc_error};
 use core::{
@@ -12,27 +12,45 @@ use hio_trait::{IoBuf, IoBufMut, SetLen, assert_size};
 
 use crate::{BufError, io_align};
 
-/// Alignment every [`AlignedBuf`] guarantees, required by direct I/O.
+/// Minimum direct-I/O alignment guaranteed by [`AlignedBuf::with_cap`].
 pub const ALIGN_4K: usize = 4096;
 
-/// Dangling but [`io_align`]-aligned address used when no allocation is owned.
+/// Unified 16 KiB alignment supporting Linux 4K, Apple Silicon 16K, and raw block I/O.
+pub const ALIGN_16K: usize = 16 * 1024;
+
+/// Default block-device buffer alignment (`max(io_align(), ALIGN_16K)`).
 #[inline]
-fn empty_ptr() -> NonNull<u8> {
-  let align = io_align();
-  // SAFETY: the alignment is a non-zero power of two, so the pointer is never
-  // null.
+pub fn block_io_align() -> usize {
+  io_align().max(ALIGN_16K)
+}
+
+/// Dangling but `align`-aligned address used when no allocation is owned.
+#[inline]
+fn empty_ptr(align: usize) -> NonNull<u8> {
+  // SAFETY: callers validate that `align` is a non-zero power of two, so the
+  // pointer is never null.
   unsafe { NonNull::new_unchecked(ptr::without_provenance_mut(align)) }
 }
 
-/// Layout of an allocation of `cap` bytes aligned to [`io_align`].
+/// Layout of an allocation of `cap` bytes aligned to `align`.
 #[inline]
-fn layout(cap: usize) -> Layout {
-  // SAFETY: only a capacity that `from_size_align` accepted at allocation time
-  // reaches this helper, and the granularity is a valid power of two.
-  unsafe { Layout::from_size_align_unchecked(cap, io_align()) }
+fn layout(cap: usize, align: usize) -> Layout {
+  // SAFETY: only a capacity and alignment that `from_size_align` accepted at
+  // allocation time reach this helper.
+  unsafe { Layout::from_size_align_unchecked(cap, align) }
 }
 
-/// Buffer whose first byte is [`io_align`]-aligned.
+/// Validates a custom alignment against [`io_align`].
+#[inline]
+fn validate_align(align: usize) -> Result<(), BufError> {
+  let min_align = io_align();
+  if !align.is_power_of_two() || align < min_align {
+    return Err(BufError::InvalidAlign { align, min_align });
+  }
+  Ok(())
+}
+
+/// Buffer whose first byte is aligned to at least [`io_align`].
 ///
 /// The value owns its allocation uniquely, so it may move to another thread but
 /// never shares its writable bytes.
@@ -44,14 +62,16 @@ pub struct AlignedBuf {
   cap: usize,
   /// Visible initialized prefix.
   len: usize,
+  /// Byte alignment of the allocation (power of two >= `io_align()`).
+  align: usize,
 }
 
-// A pointer plus two word-sized fields: 24 bytes on a 64-bit target and 12 on a
-// 32-bit one.
+// A pointer plus three word-sized fields: 32 bytes on a 64-bit target and 16 on
+// a 32-bit one.
 #[cfg(target_pointer_width = "64")]
-assert_size!(AlignedBuf, 24);
+assert_size!(AlignedBuf, 32);
 #[cfg(not(target_pointer_width = "64"))]
-assert_size!(AlignedBuf <= 12);
+assert_size!(AlignedBuf <= 16);
 
 // SAFETY: the allocation is exclusively owned, so moving it to another thread
 // transfers no shared alias.
@@ -62,16 +82,27 @@ unsafe impl Send for AlignedBuf {}
 unsafe impl Sync for AlignedBuf {}
 
 impl AlignedBuf {
-  /// Allocates `cap` bytes and leaves the visible length at zero.
+  /// Allocates `cap` bytes aligned to [`io_align`] and leaves the visible length at zero.
   ///
   /// # Errors
   /// Returns [`BufError::CapOverflow`] when the layout cannot be represented.
   #[inline]
   pub fn try_with_cap(cap: usize) -> Result<Self, BufError> {
-    Self::alloc_cap(cap, false)
+    Self::alloc_cap(cap, io_align(), false)
   }
 
-  /// Allocates `cap` bytes and leaves the visible length at zero.
+  /// Allocates `cap` bytes aligned to `align` and leaves the visible length at zero.
+  ///
+  /// # Errors
+  /// Returns [`BufError::InvalidAlign`] when `align` is not a power of two `>= io_align()`,
+  /// or [`BufError::CapOverflow`] when the layout cannot be represented.
+  #[inline]
+  pub fn try_with_cap_align(cap: usize, align: usize) -> Result<Self, BufError> {
+    validate_align(align)?;
+    Self::alloc_cap(cap, align, false)
+  }
+
+  /// Allocates `cap` bytes aligned to [`io_align`] and leaves the visible length at zero.
   ///
   /// # Panics
   /// Panics when the layout cannot be represented in the address space.
@@ -80,24 +111,61 @@ impl AlignedBuf {
     Self::try_with_cap(cap).expect("aligned capacity overflows the address space")
   }
 
-  /// Allocates `cap` zeroed bytes and exposes all of them.
+  /// Allocates `cap` bytes aligned to `align` and leaves the visible length at zero.
+  ///
+  /// # Panics
+  /// Panics when `align` is invalid or the layout overflows the address space.
+  #[inline]
+  pub fn with_cap_align(cap: usize, align: usize) -> Self {
+    Self::try_with_cap_align(cap, align).expect("invalid alignment or capacity overflow")
+  }
+
+  /// Allocates `cap` zeroed bytes aligned to [`io_align`] and exposes all of them.
   ///
   /// # Panics
   /// Panics when the layout cannot be represented in the address space.
   #[inline]
   pub fn with_zeroed(cap: usize) -> Self {
-    let mut buf = Self::alloc_cap(cap, true).expect("aligned capacity overflows the address space");
-    buf.len = cap;
-    buf
+    Self::with_zeroed_align(cap, io_align())
   }
 
-  /// Copies `src` into a fresh aligned allocation and exposes it.
+  /// Allocates `cap` zeroed bytes aligned to `align` and exposes all of them.
+  ///
+  /// # Errors
+  /// Returns [`BufError::InvalidAlign`] or [`BufError::CapOverflow`] on invalid inputs.
+  #[inline]
+  pub fn try_with_zeroed_align(cap: usize, align: usize) -> Result<Self, BufError> {
+    validate_align(align)?;
+    let mut buf = Self::alloc_cap(cap, align, true)?;
+    buf.len = cap;
+    Ok(buf)
+  }
+
+  /// Allocates `cap` zeroed bytes aligned to `align` and exposes all of them.
+  ///
+  /// # Panics
+  /// Panics when `align` is invalid or the layout overflows the address space.
+  #[inline]
+  pub fn with_zeroed_align(cap: usize, align: usize) -> Self {
+    Self::try_with_zeroed_align(cap, align).expect("invalid alignment or capacity overflow")
+  }
+
+  /// Copies `src` into a fresh [`io_align`]-aligned allocation and exposes it.
   ///
   /// # Panics
   /// Panics when `src.len()` cannot be represented in the address space.
   #[inline]
   pub fn from_slice(src: &[u8]) -> Self {
-    let mut buf = Self::with_cap(src.len());
+    Self::from_slice_align(src, io_align())
+  }
+
+  /// Copies `src` into a fresh `align`-aligned allocation and exposes it.
+  ///
+  /// # Panics
+  /// Panics when `align` is invalid or `src.len()` overflows the address space.
+  #[inline]
+  pub fn from_slice_align(src: &[u8], align: usize) -> Self {
+    let mut buf = Self::with_cap_align(src.len(), align);
     if !src.is_empty() {
       // SAFETY: the buffer owns `src.len()` writable bytes starting at its base.
       unsafe { copy_nonoverlapping(src.as_ptr(), buf.ptr.as_ptr(), src.len()) };
@@ -107,16 +175,17 @@ impl AlignedBuf {
   }
 
   /// Shared allocation path; `zeroed` selects zero-initialized memory.
-  fn alloc_cap(cap: usize, zeroed: bool) -> Result<Self, BufError> {
+  fn alloc_cap(cap: usize, align: usize, zeroed: bool) -> Result<Self, BufError> {
     if cap == 0 {
       return Ok(Self {
-        ptr: empty_ptr(),
+        ptr: empty_ptr(align),
         cap: 0,
         len: 0,
+        align,
       });
     }
     let layout =
-      Layout::from_size_align(cap, io_align()).map_err(|_| BufError::CapOverflow { cap })?;
+      Layout::from_size_align(cap, align).map_err(|_| BufError::CapOverflow { cap })?;
     // SAFETY: `layout` has a non-zero size because `cap > 0`.
     let head = unsafe {
       if zeroed {
@@ -126,7 +195,18 @@ impl AlignedBuf {
       }
     };
     let ptr = NonNull::new(head).unwrap_or_else(|| handle_alloc_error(layout));
-    Ok(Self { ptr, cap, len: 0 })
+    Ok(Self {
+      ptr,
+      cap,
+      len: 0,
+      align,
+    })
+  }
+
+  /// Byte alignment guaranteed for this buffer's base address.
+  #[inline]
+  pub fn align(&self) -> usize {
+    self.align
   }
 
   /// Allocated capacity in bytes.
@@ -205,7 +285,7 @@ impl Drop for AlignedBuf {
     if self.cap != 0 {
       // SAFETY: the allocation was created with exactly this layout and is
       // still owned by this value.
-      unsafe { dealloc(self.ptr.as_ptr(), layout(self.cap)) };
+      unsafe { dealloc(self.ptr.as_ptr(), layout(self.cap, self.align)) };
     }
   }
 }
@@ -213,7 +293,7 @@ impl Drop for AlignedBuf {
 // SAFETY: `into_raw` moves the whole owner into the token and the data address
 // stays stable for the life of the allocation.
 unsafe impl IoBuf for AlignedBuf {
-  type Raw = (NonNull<u8>, usize, usize);
+  type Raw = (NonNull<u8>, usize, usize, usize);
 
   #[inline]
   fn as_init(&self) -> &[u8] {
@@ -224,15 +304,20 @@ unsafe impl IoBuf for AlignedBuf {
   fn into_raw(self) -> (Self::Raw, *const u8, usize) {
     let me = ManuallyDrop::new(self);
     let head = me.ptr.as_ptr();
-    ((me.ptr, me.cap, me.len), head, me.len)
+    ((me.ptr, me.cap, me.len, me.align), head, me.len)
   }
 
   /// # Safety
   /// Inherits the contract of the corresponding trait method.
   #[inline]
   unsafe fn from_raw(raw: Self::Raw) -> Self {
-    let (ptr, cap, len) = raw;
-    Self { ptr, cap, len }
+    let (ptr, cap, len, align) = raw;
+    Self {
+      ptr,
+      cap,
+      len,
+      align,
+    }
   }
 }
 
@@ -271,6 +356,6 @@ unsafe impl IoBufMut for AlignedBuf {
   fn into_raw_mut(self) -> (Self::Raw, *mut u8, usize) {
     let me = ManuallyDrop::new(self);
     let head = me.ptr.as_ptr();
-    ((me.ptr, me.cap, me.len), head, me.cap)
+    ((me.ptr, me.cap, me.len, me.align), head, me.cap)
   }
 }

@@ -8,7 +8,7 @@
 
 use alloc::vec::Vec;
 
-use crate::IoResult;
+use crate::{IoError, IoResult};
 
 /// Identifier of one logical CPU.
 ///
@@ -123,6 +123,59 @@ pub trait Topology: Sized + 'static {
         push_stage(&cand_li, None, true, cnt, &mut out);
         push_stage(&cand_li, None, false, cnt, &mut out);
         out
+      }
+    }
+  }
+
+  /// Validates `place` and resolves at most `cnt` CPUs in planned order.
+  ///
+  /// Unlike [`Self::select_core_li`], an explicit [`Placement::PinList`] rejects
+  /// an empty list, duplicate CPU identifiers, or any CPU identifier outside
+  /// [`Self::allowed_cpu_li`]. Automatic placements (`Auto` and `PerfCoreFirst`)
+  /// fill up to available capacity, rejecting only `cnt == 0` or an empty
+  /// allowed set.
+  fn resolve_core_li(&self, cnt: usize, place: &Placement) -> IoResult<Vec<CpuInfo>> {
+    let allowed_li = self.allowed_cpu_li();
+    if cnt == 0 || allowed_li.is_empty() {
+      return Err(IoError::invalid_input(
+        "no eligible CPUs for the requested core placement",
+      ));
+    }
+    match place {
+      Placement::PinList(id_li) => {
+        if id_li.is_empty() {
+          return Err(IoError::invalid_input(
+            "explicit CPU pin list must not be empty",
+          ));
+        }
+        let mut seen_li: Vec<u16> = Vec::with_capacity(id_li.len());
+        let mut out: Vec<CpuInfo> = Vec::with_capacity(cnt.min(id_li.len()));
+        for &id in id_li {
+          if seen_li.contains(&id) {
+            return Err(IoError::invalid_input(
+              "duplicate CPU id in explicit pin list",
+            ));
+          }
+          seen_li.push(id);
+          let Some(cpu) = allowed_li.iter().find(|cpu| cpu.id == id).copied() else {
+            return Err(IoError::invalid_input(
+              "requested CPU id is unavailable in allowed topology",
+            ));
+          };
+          if out.len() < cnt {
+            out.push(cpu);
+          }
+        }
+        Ok(out)
+      }
+      Placement::PerfCoreFirst | Placement::Auto => {
+        let out = self.select_core_li(cnt, place.clone());
+        if out.is_empty() {
+          return Err(IoError::invalid_input(
+            "no eligible CPUs for the requested core placement",
+          ));
+        }
+        Ok(out)
       }
     }
   }

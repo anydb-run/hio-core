@@ -8,7 +8,10 @@ use std::{
   slice::from_raw_parts,
 };
 
-use hio_buf::{ALIGN_4K, AlignedBuf, BufError, IoBufExt, IoBufMutExt, IoPair, Slice};
+use hio_buf::{
+  ALIGN_4K, ALIGN_16K, AlignedBuf, BufError, IoBufExt, IoBufMutExt, IoPair, Slice, block_io_align,
+  io_align,
+};
 use hio_trait::{IoBuf, IoBufMut, IoSliceMutRaw, IoSliceRaw, IoVecBuf, IoVecBufMut, SetLen};
 
 #[test]
@@ -445,4 +448,46 @@ fn pair_guard_unwind_no_double_free() {
   }));
   assert!(caught.is_err());
   assert_eq!(drop_cnt.get(), 1);
+}
+
+#[test]
+fn aligned_custom_16k_and_invalid_align() {
+  let target_align = block_io_align().max(ALIGN_16K);
+  let empty = AlignedBuf::try_with_cap_align(0, target_align).unwrap();
+  assert_eq!(empty.align(), target_align);
+  assert_eq!(empty.as_ptr().addr() % target_align, 0);
+
+  let buf = AlignedBuf::with_cap_align(32 * 1024, target_align);
+  assert_eq!(buf.align(), target_align);
+  assert_eq!(buf.as_ptr().addr() % target_align, 0);
+
+  let zeroed = AlignedBuf::with_zeroed_align(target_align, target_align);
+  assert_eq!(zeroed.align(), target_align);
+  assert_eq!(zeroed.len(), target_align);
+  assert_eq!(zeroed.as_ptr().addr() % target_align, 0);
+
+  let from = AlignedBuf::from_slice_align(b"custom-align", target_align);
+  assert_eq!(from.align(), target_align);
+  assert_eq!(from.as_slice(), b"custom-align");
+  assert_eq!(from.as_ptr().addr() % target_align, 0);
+  let (raw, _, _) = from.into_raw();
+  // SAFETY: `raw` came from `into_raw` above.
+  let restored = unsafe { AlignedBuf::from_raw(raw) };
+  assert_eq!(restored.align(), target_align);
+  assert_eq!(restored.as_slice(), b"custom-align");
+
+  assert!(matches!(
+    AlignedBuf::try_with_cap_align(4096, 0),
+    Err(BufError::InvalidAlign { align: 0, .. })
+  ));
+  assert!(matches!(
+    AlignedBuf::try_with_cap_align(4096, 6000),
+    Err(BufError::InvalidAlign { align: 6000, .. })
+  ));
+  if io_align() > 512 {
+    assert!(matches!(
+      AlignedBuf::try_with_cap_align(4096, 512),
+      Err(BufError::InvalidAlign { align: 512, .. })
+    ));
+  }
 }

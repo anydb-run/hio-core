@@ -15,6 +15,14 @@ pub enum BufError {
     /// Rejected capacity.
     cap: usize,
   },
+  /// Requested alignment is not a power of two or is smaller than the minimum direct-I/O alignment.
+  #[error("invalid buffer alignment {align} (must be power of two >= {min_align})")]
+  InvalidAlign {
+    /// Rejected alignment.
+    align: usize,
+    /// Minimum required alignment on this host.
+    min_align: usize,
+  },
   /// Slice span lies outside the addressable range of the buffer.
   #[error("slice range {start}..{end} exceeds limit {limit}")]
   SliceOutOfBound {

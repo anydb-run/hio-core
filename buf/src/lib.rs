@@ -95,7 +95,7 @@ mod raw;
 mod slice;
 mod sys;
 
-pub use aligned::{ALIGN_4K, AlignedBuf};
+pub use aligned::{ALIGN_4K, ALIGN_16K, AlignedBuf, block_io_align};
 pub use arena::PageArena;
 #[doc(hidden)]
 pub use arena::{__discard_span, __reuse_span};
