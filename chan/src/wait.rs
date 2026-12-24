@@ -10,14 +10,16 @@ use hio_queue::barrier;
 
 pub use crate::wait_multi::MultiWait;
 
+mod dummy;
 mod node;
 mod reg;
 mod single;
 
+pub use dummy::DummyWait;
 pub use node::{BlockNode, WaitNode};
 pub(crate) use node::{WaitHandle, node_waker, replace_wait_handle};
 pub use reg::WaitReg;
-pub use single::{DummyWait, SingleWait};
+pub use single::SingleWait;
 #[cfg(test)]
 use single::{SW_EMPTY, SW_FUTEX};
 

@@ -184,8 +184,7 @@ impl AlignedBuf {
         align,
       });
     }
-    let layout =
-      Layout::from_size_align(cap, align).map_err(|_| BufError::CapOverflow { cap })?;
+    let layout = Layout::from_size_align(cap, align).map_err(|_| BufError::CapOverflow { cap })?;
     // SAFETY: `layout` has a non-zero size because `cap > 0`.
     let head = unsafe {
       if zeroed {

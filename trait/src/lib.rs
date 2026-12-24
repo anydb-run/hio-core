@@ -13,9 +13,6 @@ extern crate alloc;
 /// timeout conversions share one value and one type.
 pub const NS_PER_SEC: u64 = 1_000_000_000;
 
-#[cfg(test)]
-extern crate std;
-
 mod aux;
 mod bitdir;
 mod buf;

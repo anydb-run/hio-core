@@ -470,7 +470,7 @@ fn aligned_custom_16k_and_invalid_align() {
   assert_eq!(from.align(), target_align);
   assert_eq!(from.as_slice(), b"custom-align");
   assert_eq!(from.as_ptr().addr() % target_align, 0);
-  let (raw, _, _) = from.into_raw();
+  let (raw, ..) = from.into_raw();
   // SAFETY: `raw` came from `into_raw` above.
   let restored = unsafe { AlignedBuf::from_raw(raw) };
   assert_eq!(restored.align(), target_align);

@@ -197,6 +197,16 @@ impl Sleep {
     Some(unsafe { (*self.node.get()).assume_init_ref() })
   }
 
+  /// Unlinks this node from its owning wheel immediately if still armed.
+  ///
+  /// Composite race futures that embed `Sleep` and stay alive after returning
+  /// `Poll::Ready` call this on their non-timer ready branches so the wheel
+  /// releases the timer node at once rather than waiting for drop.
+  #[inline]
+  pub fn cancel(&self) {
+    self.cancel_armed();
+  }
+
   /// Unlinks this node from its owning wheel when still armed.
   ///
   /// A node that was never armed, or that the wheel already fired, holds no

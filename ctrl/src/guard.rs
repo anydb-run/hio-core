@@ -24,7 +24,11 @@ pub enum GuardedOut<T, R = ()> {
 /// Polls one future, then an abort signal, then a deadline timer.
 ///
 /// The inner future is polled exactly once per wake and is never cloned or
-/// boxed, so a `!Clone` future races two signals with one state machine.
+/// boxed, so a `!Clone` future races two signals with one state machine. When
+/// the inner future or abort signal resolves first, any armed deadline timer is
+/// cancelled immediately so the timer node leaves the wheel before `Guarded` is
+/// dropped. `AbortFut` embeds a self-referential wait node and therefore stays
+/// linked until `Guarded` is dropped.
 #[must_use = "a guarded future does nothing unless awaited"]
 pub struct Guarded<'a, F, R = ()> {
   /// Future that must finish before either signal fires.
@@ -71,11 +75,17 @@ where
     let me = unsafe { self.get_unchecked_mut() };
     // SAFETY: `fut` stays in place for the whole poll, which pins it again.
     if let Poll::Ready(out) = unsafe { Pin::new_unchecked(&mut me.fut) }.poll(cx) {
+      if let Some((timer, _)) = me.timer.as_ref() {
+        timer.cancel();
+      }
       return Poll::Ready(GuardedOut::Done(out));
     }
     if let Some(abort) = me.abort.as_mut() {
       // SAFETY: `abort` stays pinned inside `me.abort` and is never replaced.
       if unsafe { Pin::new_unchecked(abort) }.poll(cx).is_ready() {
+        if let Some((timer, _)) = me.timer.as_ref() {
+          timer.cancel();
+        }
         return Poll::Ready(GuardedOut::Aborted);
       }
     }

@@ -2,15 +2,15 @@
 
 use core::{
   cell::Cell,
-  future::Future,
-  pin::Pin,
-  task::{Context, Poll},
+  future::{Future, pending},
+  pin::{Pin, pin},
+  task::{Context, Poll, Waker},
   time::Duration,
 };
 use std::{rc::Rc, time::Instant};
 
 use hio_ctrl::{Guarded, GuardedOut};
-use hio_exec::{Executor, sleep, spawn_local};
+use hio_exec::{CoreContext, Executor, sleep, spawn_local};
 use hio_mock::MockDriver;
 use hio_sync::AbortSource;
 use hio_trait::DriverCfg;
@@ -101,4 +101,123 @@ fn guarded_reports_done_abort_and_expired_on_mock_clock() {
     let out = Guarded::new(async { 1 }, None, None).await;
     assert_eq!(out, GuardedOut::Done(1));
   });
+}
+
+/// Future that flips from `Pending` to `Ready` once `ready` becomes true.
+struct FlagReady<'a>(&'a Cell<bool>);
+
+impl Future for FlagReady<'_> {
+  type Output = u32;
+
+  fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<u32> {
+    if self.0.get() {
+      Poll::Ready(42)
+    } else {
+      Poll::Pending
+    }
+  }
+}
+
+#[test]
+fn guarded_new_elapsed_and_abort_wins_over_expired_and_deregisters_timer() {
+  let (driver, _wake) = MockDriver::new(&DriverCfg::new()).expect("mock driver");
+  let exec = Executor::with_driver_clock(Rc::clone(&driver));
+  exec.block_on(async move {
+    // 1. Untagged `Guarded::new` with an already-elapsed deadline returns `Expired(())`.
+    let out = Guarded::new(
+      pending::<()>(),
+      None,
+      Some(Instant::now() - Duration::from_millis(1)),
+    )
+    .await;
+    assert_eq!(out, GuardedOut::Expired(()));
+
+    // 2. When both abort token is aborted and deadline is already elapsed, `Aborted` wins.
+    let src = AbortSource::new();
+    let token = src.token();
+    src.abort();
+    let poll_cnt = Cell::new(0);
+    let out = Guarded::tagged(
+      CountingPending(&poll_cnt),
+      Some(&token),
+      Some((Instant::now() - Duration::from_millis(1), Kind::Transaction)),
+    )
+    .await;
+    assert_eq!(out, GuardedOut::Aborted);
+    assert_eq!(poll_cnt.get(), 1);
+  });
+
+  // 3. After `Guarded` finishes via `Done`, `Aborted`, or `Expired`, the timer wheel has no armed node
+  //    even before `Guarded` is dropped.
+  let ctx = CoreContext::new();
+  let _guard = ctx.enter();
+  ctx.set_clock_anchor(Instant::now(), ctx.now_ns());
+  let mut cx = Context::from_waker(Waker::noop());
+
+  // 3a. Ready inner future deregisters the armed timer immediately.
+  {
+    let ready_flag = Cell::new(false);
+    let mut g_done = pin!(Guarded::new(
+      FlagReady(&ready_flag),
+      None,
+      Some(Instant::now() + Duration::from_secs(10)),
+    ));
+    assert!(g_done.as_mut().poll(&mut cx).is_pending());
+    assert!(
+      ctx.next_deadline_ns().is_some(),
+      "timer must be armed while pending"
+    );
+    ready_flag.set(true);
+    assert_eq!(
+      g_done.as_mut().poll(&mut cx),
+      Poll::Ready(GuardedOut::Done(42))
+    );
+    assert!(
+      ctx.next_deadline_ns().is_none(),
+      "timer node must be empty immediately after Done"
+    );
+  }
+
+  // 3b. Ready abort signal deregisters the armed timer immediately.
+  {
+    let src = AbortSource::new();
+    let token = src.token();
+    let mut g_abort = pin!(Guarded::new(
+      pending::<()>(),
+      Some(&token),
+      Some(Instant::now() + Duration::from_secs(10)),
+    ));
+    assert!(g_abort.as_mut().poll(&mut cx).is_pending());
+    assert!(
+      ctx.next_deadline_ns().is_some(),
+      "timer must be armed while pending"
+    );
+    src.abort();
+    assert_eq!(
+      g_abort.as_mut().poll(&mut cx),
+      Poll::Ready(GuardedOut::Aborted)
+    );
+    assert!(
+      ctx.next_deadline_ns().is_none(),
+      "timer node must be empty immediately after Aborted"
+    );
+  }
+
+  // 3c. Expired timer leaves the wheel empty.
+  let mut g_exp = pin!(Guarded::new(
+    pending::<()>(),
+    None,
+    Some(Instant::now() + Duration::from_millis(5)),
+  ));
+  assert!(g_exp.as_mut().poll(&mut cx).is_pending());
+  let deadline = ctx.next_deadline_ns().expect("timer must be armed");
+  ctx.advance_time(deadline.saturating_add(10_000_000));
+  assert_eq!(
+    g_exp.as_mut().poll(&mut cx),
+    Poll::Ready(GuardedOut::Expired(()))
+  );
+  assert!(
+    ctx.next_deadline_ns().is_none(),
+    "timer node must be empty after Expired"
+  );
 }
