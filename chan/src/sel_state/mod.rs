@@ -706,7 +706,6 @@ pub(crate) trait SelBlock<'a>: SelArmed {
   }
 }
 
-
 mod handle;
-pub use handle::SelHandle;
 pub(crate) use handle::SelArmedGuard;
+pub use handle::SelHandle;

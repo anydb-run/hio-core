@@ -7,9 +7,9 @@ use core::{
 };
 
 use super::{BlockNode, WaitReg};
+use crate::sel_state::{SelHandle, SelState};
 #[cfg(feature = "rt")]
 use crate::ui_wake::UiWakeHook;
-use crate::sel_state::{SelHandle, SelState};
 
 /// Zero-waiter registry for unbounded channel senders that never block on capacity.
 #[derive(Default)]

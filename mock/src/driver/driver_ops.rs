@@ -14,7 +14,6 @@ use crate::{
 };
 
 impl MockDriver {
-
   /// Creates two connected loopback stream endpoints.
   pub fn tcp_pair(&self) -> IoResult<(MockSock, MockSock)> {
     let (first, second) = self.inner.borrow_mut().net.tcp_pair()?;

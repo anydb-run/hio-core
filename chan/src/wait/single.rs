@@ -695,4 +695,3 @@ impl WaitReg for SingleWait {
     self.unlock_state(prev);
   }
 }
-

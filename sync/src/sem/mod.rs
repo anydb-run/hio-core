@@ -702,6 +702,5 @@ impl Drop for OwnedSemaphorePermit {
   }
 }
 
-
 mod acquire;
 pub use acquire::AcquireFut;

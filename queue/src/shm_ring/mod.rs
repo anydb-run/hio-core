@@ -638,5 +638,4 @@ impl<'a, T: Copy> ShmSpscRing<'a, T> {
   }
 }
 
-
 mod mpsc;
