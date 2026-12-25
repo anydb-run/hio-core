@@ -18,4 +18,4 @@ pub use backoff::{
 pub use deadline::{DeadlineCheck, DeadlineElapsed, min_nonzero_3, min_nonzero_4, smaller_nonzero};
 pub use flight::{FlightLead, SingleFlight};
 pub use guard::{Guarded, GuardedOut};
-pub use rate::WindowRateLimiter;
+pub use rate::{DEFAULT_MAX_KEYS, WindowRateLimiter};

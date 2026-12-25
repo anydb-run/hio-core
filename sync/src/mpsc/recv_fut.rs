@@ -55,7 +55,7 @@ impl<T> Future for RecvFut<'_, T> {
   }
 }
 
-/// Future returned by [`Receiver::recv_many`].
+/// Future returned by [`super::Receiver::recv_many`].
 #[must_use = "a batch receive future does nothing unless awaited"]
 pub struct RecvManyFut<'a, T> {
   /// Shared channel state.

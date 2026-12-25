@@ -540,7 +540,7 @@ impl MockDriver {
   /// Replaces the effective capabilities reported by this driver.
   ///
   /// The file and signal gates follow the replacement, so the promises read
-  /// through [`IoDriver::cap`] and the behaviour of the layers agree.
+  /// through [`hio_trait::IoDriver::cap`] and the behaviour of the layers agree.
   pub fn set_cap(&self, cap: Cap) {
     self.cap.set(cap);
     let mut inner = self.inner.borrow_mut();
