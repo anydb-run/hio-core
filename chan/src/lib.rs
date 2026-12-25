@@ -18,6 +18,7 @@ mod async_tx;
 mod bit_lock;
 mod block_rx;
 mod block_tx;
+mod budget;
 pub mod error;
 mod flavor;
 mod local;
@@ -46,6 +47,7 @@ pub use async_rx::{AsyncRx, MAsyncRx, RecvFut, WeakAsyncRx};
 pub use async_tx::{AsyncTx, MAsyncTx, SendFut, WeakAsyncTx};
 pub use block_rx::{MRx, MRxIter, Rx, RxIter, WeakRx};
 pub use block_tx::{MTx, Tx, WeakTx};
+pub use budget::ByteBudget;
 pub use error::{
   RecvErr, RecvTimeoutErr, SelectError, SendErr, SendTimeoutErr, SinkErr, TryRecvErr, TrySendErr,
 };
