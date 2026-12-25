@@ -1,9 +1,5 @@
 //! Tests for stack-pinned async endpoints, blocking<->async interop, timer racing, and cancel safety.
 
-#![expect(
-  clippy::disallowed_methods,
-  reason = "the tests drive real producer and consumer threads across cores"
-)]
 use core::{
   future::{Future, poll_fn},
   pin::pin,
@@ -28,19 +24,22 @@ fn hybrid_async_blocking_conversion_and_timer_payload_recovery() {
   // Blocking sender <-> Async receiver.
   let (tx, mut arx) = mpsc::bounded_block_async::<usize>(8);
   let total = if cfg!(miri) { 40usize } else { 400usize };
-  let prod = thread::spawn(move || {
-    for i in 0..total {
-      tx.send(i).expect("blocking send");
-    }
-  });
-  let sum = block_on(async {
-    let mut acc = 0usize;
-    while let Ok(v) = arx.recv().await {
-      acc += v;
-    }
+  let sum = thread::scope(|scope| {
+    let prod = scope.spawn(move || {
+      for i in 0..total {
+        tx.send(i).expect("blocking send");
+      }
+    });
+    let acc = block_on(async {
+      let mut acc = 0usize;
+      while let Ok(v) = arx.recv().await {
+        acc += v;
+      }
+      acc
+    });
+    prod.join().expect("prod join");
     acc
   });
-  prod.join().expect("prod join");
   assert_eq!(sum, (0..total).sum());
 
   // AsyncTx <-> Rx conversion preserving refcounts.
@@ -79,9 +78,11 @@ fn async_stream_sink_and_cancellation_storm_no_deadlock() {
   let done = Arc::new(AtomicUsize::new(0));
   let iter_cnt = if cfg!(miri) { 12usize } else { 100usize };
 
-  let t1 = {
+  let mut sum = 0usize;
+  let mut got = 0usize;
+  thread::scope(|scope| {
     let tx = mtx.clone();
-    thread::spawn(move || {
+    let t1 = scope.spawn(move || {
       let nw = Waker::noop();
       let mut cx = Context::from_waker(nw);
       for i in 0..iter_cnt {
@@ -98,37 +99,35 @@ fn async_stream_sink_and_cancellation_storm_no_deadlock() {
           block_on(tx.send(i + 1)).expect("mpmc send");
         }
       }
-    })
-  };
+    });
 
-  let mut sum = 0usize;
-  let mut got = 0usize;
-  block_on(async {
-    while got < iter_cnt {
-      let early = {
-        let mut cancel_poll = pin!(mrx.recv());
-        let nw = Waker::noop();
-        let mut ncx = Context::from_waker(nw);
-        cancel_poll.as_mut().poll(&mut ncx)
-      };
-      if let Poll::Ready(Ok(v)) = early {
-        sum += v;
-        got += 1;
-        done.fetch_add(1, Ordering::Relaxed);
-        continue;
-      }
+    block_on(async {
+      while got < iter_cnt {
+        let early = {
+          let mut cancel_poll = pin!(mrx.recv());
+          let nw = Waker::noop();
+          let mut ncx = Context::from_waker(nw);
+          cancel_poll.as_mut().poll(&mut ncx)
+        };
+        if let Poll::Ready(Ok(v)) = early {
+          sum += v;
+          got += 1;
+          done.fetch_add(1, Ordering::Relaxed);
+          continue;
+        }
 
-      let fut = mrx.recv();
-      let mut fut_pin = pin!(fut);
-      let res = poll_fn(|cx| fut_pin.as_mut().poll(cx)).await;
-      if let Ok(v) = res {
-        sum += v;
-        got += 1;
-        done.fetch_add(1, Ordering::Relaxed);
+        let fut = mrx.recv();
+        let mut fut_pin = pin!(fut);
+        let res = poll_fn(|cx| fut_pin.as_mut().poll(cx)).await;
+        if let Ok(v) = res {
+          sum += v;
+          got += 1;
+          done.fetch_add(1, Ordering::Relaxed);
+        }
       }
-    }
+    });
+    t1.join().expect("prod");
   });
-  t1.join().expect("prod");
   assert_eq!(done.load(Ordering::Relaxed), iter_cnt);
   assert_eq!(sum, (1..=iter_cnt).sum());
 }
@@ -219,4 +218,65 @@ fn timed_out_send_relays_the_wake_baton() {
     Poll::Ready(Err(_)) => panic!("the parked sender saw a closed channel"),
     Poll::Pending => panic!("the parked sender was not woken for the free slot"),
   }
+}
+
+#[test]
+fn send_with_timer_multi_poll_timeout_closed_and_repoll_panic() {
+  let (mut tx, rx) = spsc::bounded_async::<String>(1);
+  tx.try_send("head".to_owned()).expect("fill ring");
+
+  let nw = Waker::noop();
+  let mut cx = Context::from_waker(nw);
+  let mut ticks = 0_u8;
+  let timer = poll_fn(move |_| {
+    ticks += 1;
+    if ticks < 3 {
+      Poll::Pending
+    } else {
+      Poll::Ready(())
+    }
+  });
+
+  // Pending across multiple polls recovers the exact payload once timer fires,
+  // and repolling the completed future panics explicitly instead of hitting UB.
+  let payload = {
+    let mut fut = pin!(tx.send_with_timer("timed".to_owned(), timer));
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+      fut.as_mut().poll(&mut cx),
+      Poll::Ready(Err(SendTimeoutErr::Timeout("timed".to_owned())))
+    );
+    catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)))
+      .expect_err("repolling a completed SendTimeoutFut must panic")
+  };
+  let msg = payload
+    .downcast_ref::<&str>()
+    .copied()
+    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+    .unwrap_or_default();
+  assert!(
+    msg.contains("SendTimeoutFut polled after completion"),
+    "{msg}"
+  );
+
+  // Freeing a slot while a timed send is pending completes `Ok(())`.
+  let mut never = poll_fn(|_| Poll::<()>::Pending);
+  {
+    let mut fut = pin!(tx.send_with_timer("delivered".to_owned(), &mut never));
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(rx.try_recv().as_deref(), Ok("head"));
+    assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+  }
+  assert_eq!(rx.try_recv().as_deref(), Ok("delivered"));
+
+  // Dropping the receiver while a timed send is pending returns `Closed(item)`.
+  tx.try_send("fill".to_owned()).expect("refill ring");
+  let mut fut = pin!(tx.send_with_timer("closed".to_owned(), never));
+  assert!(fut.as_mut().poll(&mut cx).is_pending());
+  drop(rx);
+  assert_eq!(
+    fut.as_mut().poll(&mut cx),
+    Poll::Ready(Err(SendTimeoutErr::Closed("closed".to_owned())))
+  );
 }

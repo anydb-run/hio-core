@@ -105,7 +105,7 @@ pub(crate) fn wait_u32(
     guard.push(ptr);
   }
   let _guard = WaitGuard { bucket: entry, ptr };
-  let deadline = timeout.map(|dur| Instant::now() + dur);
+  let deadline = timeout.and_then(|dur| Instant::now().checked_add(dur));
   loop {
     match deadline {
       Some(dl) => {

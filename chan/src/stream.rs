@@ -2,14 +2,13 @@
 
 use core::{
   future::{Future, poll_fn},
-  hint::unreachable_unchecked,
   pin::{Pin, pin},
   task::{Context, Poll},
 };
 
 use crate::{
   async_rx::{AsyncRx, RecvFut},
-  async_tx::{AsyncTx, SendFut},
+  async_tx::{AsyncTx, SendFut, SendStep, SendWait},
   error::{RecvErr, RecvTimeoutErr, SendErr, SendTimeoutErr, SinkErr},
   flavor::Flavor,
   shared::ChanShared,
@@ -21,7 +20,7 @@ type SendPoll<I> = Poll<Result<(), SinkErr<I>>>;
 /// Races `fut` against `timer` on one stack frame, without heap allocation.
 ///
 /// `on_done` maps the future's output; `on_timeout` receives the still-pinned
-/// future so a caller can recover a payload it had not handed over yet.
+/// future so a caller can inspect or clean up pending state.
 pub(crate) async fn race_timer<Fu, TF, O>(
   fut: Fu,
   timer: TF,
@@ -55,30 +54,69 @@ where
   }
 }
 
-/// Races a stack-pinned `SendFut` against `timer`, recovering original payload on timeout.
-pub(crate) async fn send_fut_with_timer<'a, F, TF>(
-  send_fut: SendFut<'a, F>,
+/// Stack-pinned future racing a send wait state against a deadline timer.
+#[must_use = "futures do nothing unless polled"]
+pub(crate) struct SendTimeoutFut<'a, F: Flavor, TF> {
+  wait: SendWait<'a, F>,
   timer: TF,
-) -> Result<(), SendTimeoutErr<F::Item>>
+  item: Option<F::Item>,
+}
+
+impl<F: Flavor, TF: Future<Output = ()>> Future for SendTimeoutFut<'_, F, TF> {
+  type Output = Result<(), SendTimeoutErr<F::Item>>;
+
+  /// Polls this timed send future to completion.
+  ///
+  /// # Panics
+  ///
+  /// Panics if polled again after returning [`Poll::Ready`].
+  #[inline]
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    // SAFETY: `wait` and `timer` remain pinned in place; `item` is unpinned metadata.
+    let this = unsafe { self.get_unchecked_mut() };
+    let val = this
+      .item
+      .take()
+      .expect("SendTimeoutFut polled after completion");
+    // SAFETY: `this.wait` stays pinned until `Self` drops.
+    match unsafe { Pin::new_unchecked(&mut this.wait) }.poll_step(cx, val) {
+      SendStep::Ready(res) => {
+        this.wait.finish();
+        Poll::Ready(res.map_err(|SendErr(v)| SendTimeoutErr::Closed(v)))
+      }
+      SendStep::Pending(returned) => {
+        // SAFETY: `this.timer` stays pinned until `Self` drops.
+        if unsafe { Pin::new_unchecked(&mut this.timer) }
+          .poll(cx)
+          .is_ready()
+        {
+          this.wait.finish();
+          Poll::Ready(Err(SendTimeoutErr::Timeout(returned)))
+        } else {
+          this.item = Some(returned);
+          Poll::Pending
+        }
+      }
+    }
+  }
+}
+
+/// Races a stack-pinned send operation against `timer`, recovering the payload on timeout.
+#[inline]
+pub(crate) fn send_fut_with_timer<'a, F, TF>(
+  shared: &'a ChanShared<F>,
+  item: F::Item,
+  timer: TF,
+) -> SendTimeoutFut<'a, F, TF>
 where
   F: Flavor,
   TF: Future<Output = ()>,
 {
-  race_timer(
-    send_fut,
+  SendTimeoutFut {
+    wait: SendWait::new(shared),
     timer,
-    |res| res.map_err(|SendErr(v)| SendTimeoutErr::Closed(v)),
-    |mut send_pin| {
-      let Some(item) = send_pin.as_mut().take_unsent() else {
-        debug_assert!(false, "timed out send must retain payload");
-        // SAFETY: `race_timer` takes the timeout branch only when `send_fut`
-        // has not returned `Poll::Ready`, so `SendFut` still owns `item`.
-        unsafe { unreachable_unchecked() }
-      };
-      Err(SendTimeoutErr::Timeout(item))
-    },
-  )
-  .await
+    item: Some(item),
+  }
 }
 
 /// Races a stack-pinned `RecvFut` against `timer`.

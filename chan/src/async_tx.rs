@@ -58,29 +58,31 @@ fn try_push_one<F: Flavor>(shared: &ChanShared<F>, item: F::Item) -> Result<(), 
   unsafe { shared.inner.queue().try_push_one(item) }
 }
 
-/// Poll result of a stack-pinned send future carrying `T`.
-type SendPoll<T> = Poll<Result<(), SendErr<T>>>;
+/// Progress of one non-blocking poll step on a [`SendWait`].
+pub(crate) enum SendStep<T> {
+  /// The send completed (`Ok(())` pushed or `Err(SendErr(val))` closed).
+  Ready(Result<(), SendErr<T>>),
+  /// Capacity was unavailable; ownership of the unsent item returns to the caller.
+  Pending(T),
+}
 
-/// Stack-pinned cancellation-safe future returned by async send calls.
-#[must_use = "futures do nothing unless polled"]
-pub struct SendFut<'a, F: Flavor> {
+/// Stack-pinned registration and retry state shared by [`SendFut`] and [`SendTimeoutFut`](crate::stream::SendTimeoutFut).
+pub(crate) struct SendWait<'a, F: Flavor> {
   shared: &'a ChanShared<F>,
-  item: Option<F::Item>,
   node: MaybeUninit<<F::TxReg as WaitReg>::AsyncNode>,
   node_init: bool,
   registered: bool,
   _pin: PhantomPinned,
 }
 
-// SAFETY: `ChanShared<F>` is `Sync`, `F::Item: Send`, and `AsyncNode` coordination follows `WaitReg`.
-unsafe impl<F: Flavor> Send for SendFut<'_, F> {}
+// SAFETY: `ChanShared<F>` is `Sync` and `AsyncNode` coordination follows `WaitReg`.
+unsafe impl<F: Flavor> Send for SendWait<'_, F> {}
 
-impl<'a, F: Flavor> SendFut<'a, F> {
+impl<'a, F: Flavor> SendWait<'a, F> {
   #[inline]
-  pub(crate) fn new(shared: &'a ChanShared<F>, item: F::Item) -> Self {
+  pub(crate) fn new(shared: &'a ChanShared<F>) -> Self {
     Self {
       shared,
-      item: Some(item),
       node: MaybeUninit::uninit(),
       node_init: false,
       registered: false,
@@ -88,19 +90,37 @@ impl<'a, F: Flavor> SendFut<'a, F> {
     }
   }
 
-  /// Extracts the unsent payload if a timeout future expires before send completes.
+  /// Unlinks any active wait registration (relaying unconsumed wake batons)
+  /// and drops the async wait node if initialized.
   #[inline]
-  pub(crate) fn take_unsent(self: Pin<&mut Self>) -> Option<F::Item> {
-    // SAFETY: `item` is structurally unpinned and never moved after pin except by taking on cancel.
-    unsafe { self.get_unchecked_mut() }.item.take()
+  pub(crate) fn finish(&mut self) {
+    if self.registered {
+      // SAFETY: `self.registered` implies `self.node_init`, and `self.node` stays pinned until unlinked.
+      let was_woken = unsafe {
+        self
+          .shared
+          .tx_wait
+          .cancel_async(self.node.assume_init_ref())
+      };
+      self.registered = false;
+      // Relay the baton whenever capacity remains, even if a timeout already
+      // reclaimed the payload: the wake token belongs to the next parked
+      // sender, matching `cancel_send` and `RecvFut::drop`.
+      if F::TxReg::HAS_MULTI_WAITER && was_woken && !self.shared.is_full() {
+        self.shared.tx_wait.wake_one();
+      }
+    }
+    if self.node_init {
+      self.node_init = false;
+      // SAFETY: `node_init` was true and any link in `tx_wait` was unlinked above.
+      unsafe { self.node.assume_init_drop() };
+    }
   }
-}
 
-impl<'a, F: Flavor> SendFut<'a, F> {
   /// Cold fallback when the channel is already closed before pushing.
   #[cold]
   #[inline(never)]
-  fn poll_closed(&mut self, val: F::Item) -> SendPoll<F::Item> {
+  fn poll_closed(&mut self, val: F::Item) -> SendStep<F::Item> {
     if self.registered {
       // SAFETY: `self.registered` implies `self.node_init` and `self.node` stays pinned.
       let _ = unsafe {
@@ -111,12 +131,12 @@ impl<'a, F: Flavor> SendFut<'a, F> {
       };
       self.registered = false;
     }
-    Poll::Ready(Err(SendErr(val)))
+    SendStep::Ready(Err(SendErr(val)))
   }
 
   /// Fallback when the initial `try_push_one` sees a full ring.
   #[inline(never)]
-  fn poll_slow(&mut self, cx: &mut Context<'_>, val: F::Item) -> SendPoll<F::Item> {
+  fn poll_slow(&mut self, cx: &mut Context<'_>, val: F::Item) -> SendStep<F::Item> {
     // A full ring cannot gain space while this task keeps the only thread,
     // and a cross-thread consumer publishes free space through `on_recv`,
     // which wakes a parked sender. Only the narrow window where the
@@ -134,22 +154,22 @@ impl<'a, F: Flavor> SendFut<'a, F> {
             self.registered = false;
           }
           self.shared.on_send();
-          return Poll::Ready(Ok(()));
+          return SendStep::Ready(Ok(()));
         }
         Err(returned) => v = returned,
       }
     }
     let node_ref = if self.node_init {
-      // SAFETY: `self.node_init` guarantees `self.node` was initialized earlier on this future.
+      // SAFETY: `self.node_init` guarantees `self.node` was initialized earlier on this wait state.
       unsafe { self.node.assume_init_ref() }
     } else {
       self.node_init = true;
       self.node.write(F::TxReg::new_async_node())
     };
-    // SAFETY: `node_ref` stays pinned throughout `SendFut` lifetime until `Drop`/`cancel_async`.
+    // SAFETY: `node_ref` stays pinned throughout `SendWait` lifetime until `Drop`/`cancel_async`.
     if !unsafe { self.shared.tx_wait.reg_async_edge(node_ref, cx.waker()) } {
       self.registered = false;
-      return Poll::Ready(Err(SendErr(v)));
+      return SendStep::Ready(Err(SendErr(v)));
     }
     self.registered = true;
 
@@ -157,7 +177,7 @@ impl<'a, F: Flavor> SendFut<'a, F> {
       // SAFETY: unlinks `node_ref` cleanly while pinned.
       let _ = unsafe { self.shared.tx_wait.cancel_async(node_ref) };
       self.registered = false;
-      return Poll::Ready(Err(SendErr(v)));
+      return SendStep::Ready(Err(SendErr(v)));
     }
 
     // Post-registration Dekker recheck uses `try_push` so it keeps the bounded
@@ -169,13 +189,58 @@ impl<'a, F: Flavor> SendFut<'a, F> {
         let _ = unsafe { cancel_send(self.shared, node_ref) };
         self.registered = false;
         self.shared.on_send();
-        Poll::Ready(Ok(()))
+        SendStep::Ready(Ok(()))
       }
-      Err(returned) => {
-        v = returned;
-        self.item = Some(v);
-        Poll::Pending
+      Err(returned) => SendStep::Pending(returned),
+    }
+  }
+
+  /// Advances one non-blocking send step with ownership of `val`.
+  #[inline(always)]
+  pub(crate) fn poll_step(
+    self: Pin<&mut Self>,
+    cx: &mut Context<'_>,
+    val: F::Item,
+  ) -> SendStep<F::Item> {
+    // SAFETY: `node_init` and `registered` are unpinned metadata; initialized `node` stays pinned.
+    let this = unsafe { self.get_unchecked_mut() };
+    if !this.shared.is_tx_closed() {
+      match try_push_one(this.shared, val) {
+        Ok(()) => {
+          if this.registered {
+            // SAFETY: `this.registered` implies `this.node_init` and `this.node` stays pinned.
+            let _ = unsafe { cancel_send(this.shared, this.node.assume_init_ref()) };
+            this.registered = false;
+          }
+          this.shared.on_send();
+          return SendStep::Ready(Ok(()));
+        }
+        Err(v) => return this.poll_slow(cx, v),
       }
+    }
+    this.poll_closed(val)
+  }
+}
+
+impl<F: Flavor> Drop for SendWait<'_, F> {
+  fn drop(&mut self) {
+    self.finish();
+  }
+}
+
+/// Stack-pinned cancellation-safe future returned by async send calls.
+#[must_use = "futures do nothing unless polled"]
+pub struct SendFut<'a, F: Flavor> {
+  wait: SendWait<'a, F>,
+  item: Option<F::Item>,
+}
+
+impl<'a, F: Flavor> SendFut<'a, F> {
+  #[inline]
+  pub(crate) fn new(shared: &'a ChanShared<F>, item: F::Item) -> Self {
+    Self {
+      wait: SendWait::new(shared),
+      item: Some(item),
     }
   }
 }
@@ -190,50 +255,16 @@ impl<F: Flavor> Future for SendFut<'_, F> {
   /// Panics if polled again after returning [`Poll::Ready`].
   #[inline(always)]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    // SAFETY: `item`, `node_init`, and `registered` are unpinned metadata; initialized `node` stays pinned.
+    // SAFETY: `wait` stays pinned inside `Self`; `item` is unpinned metadata.
     let this = unsafe { self.get_unchecked_mut() };
     let val = this.item.take().expect("SendFut polled after completion");
-
-    if !this.shared.is_tx_closed() {
-      match try_push_one(this.shared, val) {
-        Ok(()) => {
-          if this.registered {
-            // SAFETY: `this.registered` implies `this.node_init` and `this.node` stays pinned.
-            let _ = unsafe { cancel_send(this.shared, this.node.assume_init_ref()) };
-            this.registered = false;
-          }
-          this.shared.on_send();
-          return Poll::Ready(Ok(()));
-        }
-        Err(v) => return this.poll_slow(cx, v),
+    // SAFETY: `this.wait` stays pinned until `Self` drops.
+    match unsafe { Pin::new_unchecked(&mut this.wait) }.poll_step(cx, val) {
+      SendStep::Ready(res) => Poll::Ready(res),
+      SendStep::Pending(returned) => {
+        this.item = Some(returned);
+        Poll::Pending
       }
-    }
-    this.poll_closed(val)
-  }
-}
-
-impl<F: Flavor> Drop for SendFut<'_, F> {
-  fn drop(&mut self) {
-    if self.registered {
-      // SAFETY: `self.registered` implies `self.node_init`, and `self.node` stays pinned until unlinked.
-      let was_woken = unsafe {
-        self
-          .shared
-          .tx_wait
-          .cancel_async(self.node.assume_init_ref())
-      };
-      self.registered = false;
-      // Relay the baton whenever capacity remains, even if a timeout already
-      // took the payload back through `take_unsent`: the wake token belongs to
-      // the next parked sender, matching `cancel_send` and `RecvFut::drop`.
-      if F::TxReg::HAS_MULTI_WAITER && was_woken && !self.shared.is_full() {
-        self.shared.tx_wait.wake_one();
-      }
-    }
-    if self.node_init {
-      self.node_init = false;
-      // SAFETY: `node_init` was true and any link in `tx_wait` was unlinked above.
-      unsafe { self.node.assume_init_drop() };
     }
   }
 }
@@ -291,7 +322,7 @@ macro_rules! impl_async_tx {
       where
         TF: Future<Output = ()> + 'a,
       {
-        send_fut_with_timer(self.send(item), timer)
+        send_fut_with_timer(&self.shared, item, timer)
       }
 
       /// Sends `item` racing against `hio_exec`'s 4KB timing wheel (`#[cfg(feature = "rt")]`).
