@@ -7,11 +7,10 @@ use std::{
   marker::PhantomData,
   pin::Pin,
   rc::Rc,
-  sync::Arc,
   thread::{self, ThreadId},
 };
 
-use hio_queue::{MpscSeg, RawQueue};
+use hio_queue::SharedMpscSeg;
 use hio_trait::{
   AsKtlsFd, BufResult, Domain, IoResult, SockCfg, SockType, TXT_FOREIGN_SOCK, foreign_handle,
 };
@@ -22,24 +21,12 @@ use crate::driver::{MockDriver, MockInner, wake_all};
 ///
 /// A handle may move to another thread before it is adopted, so the queue is
 /// shared rather than thread-local: `Drop` only appends a bare endpoint id and
-/// the owning driver reclaims it on its next loop step. This alias is the one
-/// core-crossing type of the mock, so the workspace-wide ban on `Arc` is
-/// lifted for it alone: the lock-free `MpscSeg` from `hio_queue` carries the
-/// endpoint ids a `Send` unbound handle released on a foreign thread back to
-/// the owning loop, with no lock and no allocation until the first push.
-#[expect(
-  clippy::disallowed_types,
-  reason = "the Send unbound handle must queue its endpoint id for the owning thread"
-)]
-pub(crate) type ReleaseQueue = Arc<MpscSeg<u64>>;
+/// the owning driver reclaims it on its next loop step.
+pub(crate) type ReleaseQueue = SharedMpscSeg<u64>;
 
 /// Creates the release queue of one driver.
-#[expect(
-  clippy::disallowed_types,
-  reason = "the Send unbound handle must queue its endpoint id for the owning thread"
-)]
 pub(crate) fn new_release_queue() -> ReleaseQueue {
-  Arc::new(MpscSeg::new())
+  SharedMpscSeg::new()
 }
 
 /// Records an accepted handle dropped before adoption.

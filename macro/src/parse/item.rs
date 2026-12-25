@@ -408,20 +408,21 @@ pub(crate) fn parse_fn<S: Clone, R: Clone>(
     ));
   };
   let param_li = split_param_li(param_inner);
-  let param = match param_li.len() {
-    0 => ParamKind::None,
-    1 => {
-      if let Some(self_tok) = has_self_receiver(&param_li[0]) {
+  let mut param_iter = param_li.into_iter();
+  let param = match (param_iter.next(), param_iter.next()) {
+    (None, _) => ParamKind::None,
+    (Some(first), None) => {
+      if let Some(self_tok) = has_self_receiver(&first) {
         return Err(ParseErr::new(
           self_tok.span.clone(),
           format!("`{attr_name}` function cannot take `self`"),
         ));
       }
-      ParamKind::One(param_li.into_iter().next().expect("checked len == 1"))
+      ParamKind::One(first)
     }
-    _ => {
+    (Some(_), Some(second)) => {
       return Err(ParseErr::new(
-        param_li[1][0].span.clone(),
+        second[0].span.clone(),
         "at most one context parameter (`ctx: hio::CoreCtx` or `driver`) is supported",
       ));
     }

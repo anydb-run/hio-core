@@ -1,12 +1,12 @@
 //! Class buckets, arenas and shared pool state.
 
 use alloc::vec::Vec;
-use core::mem::take;
+use core::{alloc::Layout, mem::take};
 
 use hio_trait::{BitDir, EwmaWatermark};
 
 use super::{buf::PooledShared, *};
-use crate::sys;
+use crate::{ALIGN_4K, sys};
 
 #[derive(Debug)]
 /// One mapped arena.
@@ -132,8 +132,14 @@ impl ClassBucket {
   #[cold]
   #[inline(never)]
   pub(super) fn open_arena(&mut self, class: SizeClass) -> usize {
+    let byte_len = class.arena_byte_len();
+    // SAFETY: every `SizeClass::arena_byte_len` is a non-zero power-of-two
+    // multiple of `ALIGN_4K` well within `isize::MAX`.
+    let layout = unsafe { Layout::from_size_align_unchecked(byte_len, ALIGN_4K) };
+    // SAFETY: `layout.size()` is non-zero for every `SizeClass`.
+    let ptr = unsafe { sys::alloc_chunk(layout) };
     let arena = ArenaSlot {
-      ptr: sys::alloc_chunk(class.arena_byte_len()),
+      ptr,
       free_mask: class.full_mask(),
       dirty_uninit_mask: 0,
       idle_tick: 0,

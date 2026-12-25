@@ -170,7 +170,7 @@ impl<'a> SelSlot<'a> {
   fn with_flags(&self, addr: usize) -> NonNull<()> {
     self
       .rx_ptr
-      .with_addr(NonZero::new(addr).expect("a tagged pointer address stays non-zero"))
+      .with_addr(NonZero::new(addr).unwrap_or(self.rx_ptr.addr()))
   }
 
   #[inline]

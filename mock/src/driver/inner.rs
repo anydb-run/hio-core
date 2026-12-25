@@ -14,12 +14,7 @@ use crate::{clock::NS_PER_MS, error::err};
 ///
 /// Every entry addresses one vector element kept alive by its op until
 /// completion, and entries never overlap.
-#[expect(
-  clippy::needless_lifetimes,
-  clippy::mut_from_ref,
-  reason = "the table is shared but every entry owns distinct raw buffer bytes"
-)]
-unsafe fn view_mut_li<'a>(slice_li: &'a [IoSliceMutRaw]) -> Vec<&'a mut [u8]> {
+unsafe fn view_mut_li<'a>(slice_li: &[IoSliceMutRaw]) -> Vec<&'a mut [u8]> {
   slice_li
     .iter()
     .map(|entry| {
@@ -38,11 +33,7 @@ unsafe fn view_mut_li<'a>(slice_li: &'a [IoSliceMutRaw]) -> Vec<&'a mut [u8]> {
 ///
 /// Every entry addresses one gather element kept alive by its op until
 /// completion, and entries never overlap.
-#[expect(
-  clippy::needless_lifetimes,
-  reason = "explicit lifetime binds the views to the op-owned table"
-)]
-unsafe fn view_li<'a>(slice_li: &'a [IoSliceRaw]) -> Vec<&'a [u8]> {
+unsafe fn view_li(slice_li: &[IoSliceRaw]) -> Vec<&[u8]> {
   slice_li
     .iter()
     .map(|entry| {

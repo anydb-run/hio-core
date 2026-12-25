@@ -9,6 +9,8 @@
 mod group;
 mod preempt;
 
+#[doc(hidden)]
+pub use group::__test_group;
 pub(crate) use group::SchedGroupTable;
 pub use group::{DEFAULT_SHARE, MAX_SCHED_GROUP, SchedGroup};
 pub use preempt::{

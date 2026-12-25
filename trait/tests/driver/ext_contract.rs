@@ -132,7 +132,6 @@ impl ShmRegion for DummyShm {
 struct DummyPark;
 
 impl SharedPark for DummyPark {
-  #[expect(clippy::disallowed_types, reason = "contract test for SharedPark")]
   fn wait_u32(
     &self,
     _scope: SyncScope,
@@ -146,12 +145,10 @@ impl SharedPark for DummyPark {
     Ok(WaitOutcome::TimedOut)
   }
 
-  #[expect(clippy::disallowed_types, reason = "contract test for SharedPark")]
   fn wake_one(&self, _scope: SyncScope, _atom: &AtomicU32) -> IoResult<()> {
     Ok(())
   }
 
-  #[expect(clippy::disallowed_types, reason = "contract test for SharedPark")]
   fn wake_all(&self, _scope: SyncScope, _atom: &AtomicU32) -> IoResult<()> {
     Ok(())
   }
@@ -677,7 +674,6 @@ fn ext_traits_compile_and_filter_bitmask() {
   assert!(!filter.contains_write());
   assert_eq!(WatchFilter::from_raw(u32::MAX), WatchFilter::ALL);
 
-  #[expect(clippy::disallowed_types, reason = "test fixture verifying SharedPark")]
   let atom = AtomicU32::new(5);
   let park = DummyPark;
   assert_eq!(

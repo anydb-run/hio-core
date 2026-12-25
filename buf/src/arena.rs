@@ -61,13 +61,12 @@ impl PageArena {
     }
     // The base alignment is the documented direct-I/O floor; `len` is already a
     // whole number of base pages and `io_align` is at least `ALIGN_4K`.
-    if Layout::from_size_align(len, ALIGN_4K).is_err() {
+    let Ok(layout) = Layout::from_size_align(len, ALIGN_4K) else {
       return Err(BufError::CapOverflow { cap: byte_len });
-    }
-    // SAFETY: `len` is non-zero (checked above) and the `ALIGN_4K` layout was
-    // accepted, so `alloc_chunk` cannot panic, and it aborts instead of
-    // returning null.
-    let base = unsafe { NonNull::new_unchecked(sys::alloc_chunk(len)) };
+    };
+    // SAFETY: `len` is non-zero (checked above) and `layout` is valid, so
+    // `alloc_chunk` returns a live page-aligned pointer or aborts on OOM.
+    let base = unsafe { NonNull::new_unchecked(sys::alloc_chunk(layout)) };
     Ok(Self { base, len })
   }
 

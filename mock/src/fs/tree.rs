@@ -11,14 +11,14 @@ use super::{
 use crate::error::err;
 
 impl MockFs {
-  fn stat_node(&self, node: &MockNode) -> FileStat {
+  fn stat_node(&self, node: &MockNode) -> IoResult<FileStat> {
     match node {
       MockNode::File(ino) => {
         let inode = self
           .inode_map
           .get(ino)
-          .expect("file node references a live inode");
-        FileStat {
+          .ok_or_else(|| err(io::ErrorKind::NotFound, TXT_NOT_FOUND))?;
+        Ok(FileStat {
           size: inode.data.len() as u64,
           is_file: true,
           is_dir: false,
@@ -29,9 +29,9 @@ impl MockFs {
           ino: *ino,
           mode: inode.mode,
           nlink: inode.nlink,
-        }
+        })
       }
-      MockNode::Dir(meta) => FileStat {
+      MockNode::Dir(meta) => Ok(FileStat {
         size: 0,
         is_file: false,
         is_dir: true,
@@ -42,8 +42,8 @@ impl MockFs {
         ino: meta.ino,
         mode: MODE_DIR,
         nlink: 2,
-      },
-      MockNode::Symlink { meta, target } => FileStat {
+      }),
+      MockNode::Symlink { meta, target } => Ok(FileStat {
         size: target.as_os_str().len() as u64,
         is_file: false,
         is_dir: false,
@@ -54,7 +54,7 @@ impl MockFs {
         ino: meta.ino,
         mode: MODE_SYMLINK,
         nlink: 1,
-      },
+      }),
     }
   }
 
@@ -65,7 +65,7 @@ impl MockFs {
       .node_map
       .get(&path)
       .ok_or_else(|| err(io::ErrorKind::NotFound, TXT_NOT_FOUND))?;
-    Ok(self.stat_node(node))
+    self.stat_node(node)
   }
 
   /// Creates one directory.
@@ -358,7 +358,7 @@ impl MockFs {
       if rest.is_empty() || rest.contains(&b'/') {
         continue;
       }
-      let st = self.stat_node(node);
+      let st = self.stat_node(node)?;
       entry_li.push(BulkDirEntry {
         name: PathOwned::from(rest),
         size: st.size,

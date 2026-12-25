@@ -96,8 +96,12 @@ pub trait WaitReg: Send + Sync + Default {
   /// pinned until [`Self::finish_blocking_opt`] returns.
   #[inline]
   unsafe fn reg_blocking_opt(&self, node: Option<&BlockNode>) -> bool {
+    let Some(node) = node else {
+      debug_assert!(false, "blocking node required");
+      return false;
+    };
     // SAFETY: forwarded from contract (`None` only when `!Self::NEEDS_NODE`).
-    unsafe { self.reg_blocking(node.expect("blocking node required")) }
+    unsafe { self.reg_blocking(node) }
   }
 
   /// Blocking park allowing node omission when `!Self::NEEDS_NODE`.
@@ -107,8 +111,12 @@ pub trait WaitReg: Send + Sync + Default {
   /// Matches [`Self::reg_blocking_opt`] contract.
   #[inline]
   unsafe fn park_blocking_opt(&self, node: Option<&BlockNode>, timeout: Option<Duration>) {
+    let Some(node) = node else {
+      debug_assert!(false, "blocking node required");
+      return;
+    };
     // SAFETY: forwarded from contract.
-    unsafe { self.park_blocking(node.expect("blocking node required"), timeout) }
+    unsafe { self.park_blocking(node, timeout) }
   }
 
   /// Blocking cleanup allowing node omission when `!Self::NEEDS_NODE`.
@@ -118,8 +126,12 @@ pub trait WaitReg: Send + Sync + Default {
   /// Matches [`Self::reg_blocking_opt`] contract.
   #[inline]
   unsafe fn finish_blocking_opt(&self, node: Option<&BlockNode>) -> bool {
+    let Some(node) = node else {
+      debug_assert!(false, "blocking node required");
+      return false;
+    };
     // SAFETY: forwarded from contract.
-    unsafe { self.finish_blocking(node.expect("blocking node required")) }
+    unsafe { self.finish_blocking(node) }
   }
 
   /// Whether this end uses the SC wake protocol (fixed at channel construction).

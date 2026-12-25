@@ -20,10 +20,13 @@ use crate::{CoreKind, CpuInfo, DriverCfg, NumaId, PollMode, Topology};
 const MIN_PAGE_BYTE: u32 = 4096;
 
 /// Default timer-wheel tick: one millisecond.
-const DEFAULT_TIMER_TICK_NS: NonZeroU64 = NonZeroU64::new(1_000_000).unwrap();
+const DEFAULT_TIMER_TICK_NS: NonZeroU64 = NonZeroU64::MIN.saturating_add(999_999);
 
 /// Latency-oriented timer-wheel tick: half a millisecond.
-const LATENCY_TIMER_TICK_NS: NonZeroU64 = NonZeroU64::new(500_000).unwrap();
+const LATENCY_TIMER_TICK_NS: NonZeroU64 = NonZeroU64::MIN.saturating_add(499_999);
+
+const _: () = assert!(DEFAULT_TIMER_TICK_NS.get() == 1_000_000);
+const _: () = assert!(LATENCY_TIMER_TICK_NS.get() == 500_000);
 
 /// Default fair share of one user-space I/O class.
 pub const DEFAULT_IO_SHARE: u32 = 1000;

@@ -20,11 +20,17 @@ use crate::{flavor::Flavor, wait::WaitReg};
 /// timeout must still expire instead of silently blocking forever.
 #[inline]
 pub(crate) fn deadline_after(now: Instant, dur: Duration) -> Instant {
-  now.checked_add(dur).unwrap_or_else(|| {
-    now
-      .checked_add(Duration::from_secs(1 << 33))
-      .expect("distant deadline fits Instant")
-  })
+  if let Some(dl) = now.checked_add(dur) {
+    return dl;
+  }
+  let mut secs = 1u64 << 33;
+  while secs > 0 {
+    if let Some(dl) = now.checked_add(Duration::from_secs(secs)) {
+      return dl;
+    }
+    secs >>= 1;
+  }
+  now
 }
 
 /// Wake protocol a freshly built endpoint starts on when its bound does not
@@ -126,26 +132,28 @@ pub(crate) fn async_spin_try<V, R>(
 /// after every yield and returns `Some(hit)` to end the window early; `None`
 /// comes back once the window elapsed without a hit.
 #[inline]
-pub(crate) fn yield_window<H>(
+pub(crate) fn yield_window<V, H>(
   cap: Option<usize>,
-  mut probe: impl FnMut() -> Option<H>,
-) -> Option<H> {
+  mut val: V,
+  mut probe: impl FnMut(V) -> Result<H, V>,
+) -> Result<H, V> {
   if cap != Some(1) {
-    return None;
+    return Err(val);
   }
   let until = Instant::now() + Duration::from_micros(ONE_YIELD_US);
   for _ in 0..ONE_YIELD_ROUND_CNT {
     for _ in 0..ONE_YIELD_SPIN_CNT {
       thread::yield_now();
-      if let Some(hit) = probe() {
-        return Some(hit);
+      match probe(val) {
+        Ok(hit) => return Ok(hit),
+        Err(next) => val = next,
       }
     }
     if Instant::now() >= until {
-      return None;
+      return Err(val);
     }
   }
-  None
+  Err(val)
 }
 
 /// Cold endpoint counts and wake-locality hint packed onto one cache line.
@@ -191,22 +199,21 @@ impl<F: Flavor> ChanShared<F> {
   /// converted later via `into_async` / `into_blocking` keep the mode built
   /// here and stay on the asymmetric protocol when this returns `false`.
   pub fn new_sc(inner: F, rx_sc: bool, tx_sc: bool) -> Arc<Self> {
-    let mut shared = Arc::new(Self {
+    let mut tx_wait = F::TxReg::default();
+    let mut rx_wait = F::RxReg::default();
+    rx_wait.set_sc(rx_sc);
+    tx_wait.set_sc(tx_sc);
+    Arc::new(Self {
       inner,
-      tx_wait: F::TxReg::default(),
-      rx_wait: F::RxReg::default(),
+      tx_wait,
+      rx_wait,
       end_cnt: CachePad::new(EndCnt {
         tx: AtomicUsize::new(1),
         rx: AtomicUsize::new(1),
         same_core: AtomicBool::new(false),
         cfg: active_cfg(),
       }),
-    });
-    // SAFETY-free: `Arc::get_mut` succeeds because the fresh channel has one owner.
-    let core = Arc::get_mut(&mut shared).expect("fresh channel is uniquely owned");
-    core.rx_wait.set_sc(rx_sc);
-    core.tx_wait.set_sc(tx_sc);
-    shared
+    })
   }
 
   /// Creates a shared kernel whose two ends both stay on the creating thread.
@@ -222,13 +229,25 @@ impl<F: Flavor> ChanShared<F> {
   /// kernel is never reachable from another thread: its handles own the only
   /// `Arc` clones and cannot be sent.
   pub fn new_local(inner: F) -> Arc<Self> {
-    let mut shared = Self::new(inner);
-    let core = Arc::get_mut(&mut shared).expect("fresh channel is uniquely owned");
-    core.rx_wait.set_local(true);
-    core.tx_wait.set_local(true);
-    core.end_cnt.same_core.store(true, Ordering::Relaxed);
-    core.inner.queue().set_same_core(true);
-    shared
+    let sc = async_sc();
+    let mut tx_wait = F::TxReg::default();
+    let mut rx_wait = F::RxReg::default();
+    rx_wait.set_sc(sc);
+    tx_wait.set_sc(sc);
+    rx_wait.set_local(true);
+    tx_wait.set_local(true);
+    inner.queue().set_same_core(true);
+    Arc::new(Self {
+      inner,
+      tx_wait,
+      rx_wait,
+      end_cnt: CachePad::new(EndCnt {
+        tx: AtomicUsize::new(1),
+        rx: AtomicUsize::new(1),
+        same_core: AtomicBool::new(true),
+        cfg: active_cfg(),
+      }),
+    })
   }
 
   #[inline]

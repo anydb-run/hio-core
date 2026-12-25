@@ -218,7 +218,7 @@ impl<T: 'static> Sharded<T> {
         return Err(sync.take_failure());
       }
       state.phase1_done = true;
-      sync.cond.notify_all();
+      StartupSync::notify_all(&mut state);
     }
 
     // Phase 2: wait for every core to construct `T`, install its loop waker and report outcome.
@@ -232,7 +232,7 @@ impl<T: 'static> Sharded<T> {
         return Err(sync.take_failure());
       }
       state.verdict = StartupVerdict::Run;
-      sync.cond.notify_all();
+      StartupSync::notify_all(&mut state);
     }
 
     Ok(Self {
@@ -384,6 +384,22 @@ impl<T: 'static> Sharded<T> {
   }
 
   /// Publishes the shutdown flag once, before any wake.
+  #[doc(hidden)]
+  pub fn __request_stop(&mut self) {
+    self.request_stop();
+  }
+
+  /// Queues a closure on `core` and returns its raw join handle.
+  #[doc(hidden)]
+  pub fn __spawn_shard_call<F, R>(&self, core: usize, f: F) -> Result<RemoteJoinHandle<Result<R>>>
+  where
+    F: AsyncFnOnce(&T) -> R + Send + 'static,
+    R: Send + 'static,
+  {
+    self.spawn_shard_call(core, f)
+  }
+
+  /// Publishes the shutdown flag once, before any wake.
   ///
   /// The release store precedes every [`WakeSlot::wake`], so a worker that
   /// re-checks the flag after its drain observes the request and a worker that
@@ -448,7 +464,3 @@ fn abort_start(
   drop(state);
   let _ = join_all_handle_li(thread_li);
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/sharded.rs"]
-mod test;

@@ -1,9 +1,6 @@
 //! Header and cursor corruption cases for the shared ring attach path.
-//!
-//! The header lives in memory another process wrote, so every field is
-//! untrusted. Each case rewrites one field of an initialized region and then
-//! re-attaches, pinning the rejection variant to the field it guards.
 
+#![cfg(all(feature = "std", feature = "shm"))]
 #![expect(
   clippy::disallowed_methods,
   reason = "the regression needs a real peer thread rewriting the mapped header"
@@ -23,11 +20,12 @@ use std::{
   thread,
 };
 
-use crate::{
-  error::ShmError,
-  shm_ring::{
-    CONS_LINE_OFF, PROD_LINE_OFF, RING_MAGIC, RING_VERSION, ShmMpscRing, ShmRingHdr, ShmSpscRing,
+use hio_queue::{
+  __test_shm::{
+    CONS_LINE_OFF, PROD_LINE_OFF, RING_MAGIC, RING_VERSION, ShmRingHdr, cast_aligned_const,
+    cast_aligned_mut,
   },
+  ShmError, ShmMpscRing, ShmSpscRing,
 };
 
 /// 128-byte aligned zero-initialized region, matching the ring's base contract.
@@ -50,15 +48,14 @@ impl Mem {
   }
 
   fn hdr(&mut self) -> &mut ShmRingHdr {
-    // The base is 128-byte aligned, as `Mem::new` requests and the ring asserts.
     // SAFETY: the base is 128-byte aligned and covers the fixed header block.
-    unsafe { &mut *crate::cast_aligned_mut::<ShmRingHdr>(self.ptr.as_ptr()) }
+    unsafe { &mut *cast_aligned_mut::<ShmRingHdr>(self.ptr.as_ptr()) }
   }
 
   /// `off` is either `PROD_LINE_OFF` or `CONS_LINE_OFF`, both 128-byte aligned.
   fn cursor(&self, off: usize) -> &AtomicU64 {
     // SAFETY: `off` stays inside the region and the cursor lines are aligned.
-    unsafe { &*crate::cast_aligned_const::<AtomicU64>(self.ptr.as_ptr().add(off)) }
+    unsafe { &*cast_aligned_const::<AtomicU64>(self.ptr.as_ptr().add(off)) }
   }
 }
 
@@ -111,8 +108,6 @@ fn geometry_fields_are_revalidated() {
 
   let (mut mem, need2) = spsc(4);
   let _ = need;
-  // A widened capacity changes the derived geometry, so the stored fingerprint
-  // and slot span no longer match.
   mem.hdr().cap = 5;
   // SAFETY: the region stays mapped; only the header bytes changed.
   let err = unsafe { ShmSpscRing::<u64>::attach_raw(mem.ptr, mem.len()) }.err();
@@ -129,7 +124,6 @@ fn geometry_fields_are_revalidated() {
 #[test]
 fn misaligned_base_is_rejected_before_the_header_is_read() {
   let (mem, need) = spsc(4);
-  // Grow the region so a deliberately misaligned base still fits the geometry.
   let wide = Mem::new(need + 128);
   // SAFETY: `wide` owns at least `need` bytes past the shifted base.
   let shifted = unsafe { wide.ptr.as_ptr().add(8) };
@@ -150,8 +144,7 @@ fn forged_cursors_stay_within_capacity() {
     for &tail in &forged {
       mem.cursor(CONS_LINE_OFF).store(head, Ordering::Release);
       mem.cursor(PROD_LINE_OFF).store(tail, Ordering::Release);
-      // SAFETY: the region is mapped and single-threaded here; the cursors are
-      // the only forged inputs and every operation must stay bounded.
+      // SAFETY: the region is mapped and single-threaded here.
       let ring = unsafe { ShmSpscRing::<u64>::attach_raw(mem.ptr, mem.len()) }
         .expect("attach tolerates forged cursors");
       assert!(
@@ -167,7 +160,6 @@ fn forged_cursors_stay_within_capacity() {
     }
   }
 
-  // The MPSC variant refuses a slot whose turn counter is ahead of the tail.
   let need = ShmMpscRing::<u64>::required_byte_len(cap).expect("required bytes");
   let mem = Mem::new(need);
   // SAFETY: `mem` uniquely owns the region during setup.
@@ -181,8 +173,6 @@ fn forged_cursors_stay_within_capacity() {
   assert!(matches!(ring.try_push(1), Err(1)));
 }
 
-/// Starts a background thread flipping the `cap` header field between its legal
-/// value and an amplified one. Returns the stop flag and the join handle.
 #[cfg(not(miri))]
 #[expect(
   clippy::cast_ptr_alignment,
@@ -198,8 +188,7 @@ fn flip_cap_thread(
   let handle = {
     let stop = Arc::clone(&stop);
     thread::spawn(move || {
-      // SAFETY: `cap` is a 4-byte `u32` field at `cap_off` inside the live
-      // mapping; atomic access models the untrusted peer's rewrite.
+      // SAFETY: `cap` is a 4-byte `u32` field at `cap_off` inside the live mapping.
       let cap = unsafe { &*((base_addr as *const u8).add(cap_off).cast::<AtomicU32>()) };
       let mut amplified_now = false;
       while !stop.load(Ordering::Relaxed) {
@@ -215,8 +204,6 @@ fn flip_cap_thread(
   (stop, handle)
 }
 
-/// A peer rewriting `cap` between the hash check and the returned context must
-/// never yield a ring whose capacity exceeds the validated one.
 #[cfg(not(miri))]
 #[test]
 fn concurrent_cap_flip_never_escapes_validated_capacity() {
@@ -226,13 +213,11 @@ fn concurrent_cap_flip_never_escapes_validated_capacity() {
   let (stop, writer) = flip_cap_thread(mem.ptr.as_ptr() as usize, LEGAL_CAP, AMPLIFIED_CAP);
 
   for _ in 0..10_000 {
-    // SAFETY: the mapping stays live across the loop; the concurrent `cap`
-    // rewrite is exactly the attacker input this regression pins.
+    // SAFETY: the mapping stays live across the loop.
     match unsafe { ShmSpscRing::<u64>::attach_raw(mem.ptr, mem.len()) } {
       Ok(ring) => {
         assert_eq!(ring.cap(), LEGAL_CAP, "amplified capacity escaped attach");
         assert!(ring.len() <= ring.cap());
-        // Every traversal stays inside the geometry validated at attach.
         let _ = ring.try_pop();
         let _ = ring.try_push(1);
         let _ = ring.pop_batch(&mut [MaybeUninit::uninit(); 2]);
@@ -248,8 +233,6 @@ fn concurrent_cap_flip_never_escapes_validated_capacity() {
   writer.join().expect("cap flip thread");
 }
 
-/// The MPSC flavor routes through the same validator, so it must reject the
-/// amplified snapshot equally and only traverse validated slots.
 #[cfg(not(miri))]
 #[test]
 fn concurrent_mpsc_cap_flip_never_escapes_validated_capacity() {
@@ -262,8 +245,7 @@ fn concurrent_mpsc_cap_flip_never_escapes_validated_capacity() {
   let (stop, writer) = flip_cap_thread(mem.ptr.as_ptr() as usize, LEGAL_CAP, AMPLIFIED_CAP);
 
   for _ in 0..10_000 {
-    // SAFETY: the mapping stays live across the loop; the concurrent `cap`
-    // rewrite is exactly the attacker input this regression pins.
+    // SAFETY: the mapping stays live across the loop.
     match unsafe { ShmMpscRing::<u64>::attach_raw(mem.ptr, mem.len()) } {
       Ok(ring) => {
         assert_eq!(ring.cap(), LEGAL_CAP, "amplified capacity escaped attach");

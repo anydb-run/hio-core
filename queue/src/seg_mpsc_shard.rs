@@ -27,7 +27,7 @@
 //! need per-handle FIFO across a thread move must keep the handle on one thread
 //! or synchronize their sends themselves.
 
-use core::{array::from_fn, cell::Cell, fmt};
+use core::{array::from_fn, cell::Cell, fmt, hint::unreachable_unchecked};
 
 use crate::{
   pad::CachePad,
@@ -206,18 +206,18 @@ impl<T> RawSelectQueue for MpscShardSeg<T> {
     debug_assert!(idx < SHARD_CNT);
     // SAFETY: the token came from `try_select` on this single consumer, so the
     // selected lane was installed and still holds the ready message.
-    let lane = self
-      .shard
-      .lane_loaded(idx)
-      .expect("selected lane must be installed");
-    self
-      .pop_at(lane, idx)
-      .expect("MpscShardSeg token must read valid item")
+    let Some(lane) = self.shard.lane_loaded(idx) else {
+      debug_assert!(false, "selected lane must be installed");
+      // SAFETY: `token` came from `try_select` on this single consumer.
+      unsafe { unreachable_unchecked() }
+    };
+    let Some(item) = self.pop_at(lane, idx) else {
+      debug_assert!(false, "MpscShardSeg token must read valid item");
+      // SAFETY: `token` came from `try_select` on this single consumer.
+      unsafe { unreachable_unchecked() }
+    };
+    item
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/seg_mpsc_shard.rs"]
-mod tests;
 
 impl<T> MultiProducer for MpscShardSeg<T> {}

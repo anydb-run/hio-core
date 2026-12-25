@@ -18,7 +18,7 @@ use core::{
   cell::{Cell, RefCell, UnsafeCell},
   future::Future,
   marker::PhantomData,
-  mem::{MaybeUninit, forget, take},
+  mem::{MaybeUninit, forget, size_of, take},
   num::{NonZeroU32, NonZeroU64},
   pin::Pin,
   ptr::{self, NonNull},
@@ -74,8 +74,6 @@ pub(crate) use guard::{
 pub(crate) use guard::{
   current_ctx_wall_clock_us, set_current_ctx_wall_clock_us, try_current_ctx_wall_clock_us,
 };
-#[cfg(test)]
-pub(crate) use ready::LIFO_STREAK_MAX;
 pub(crate) use ready::release_queue_ref;
 pub use ready::{COOP_BUDGET, DriveStat, ReadyQueue};
 #[cfg(feature = "std")]
@@ -92,6 +90,9 @@ pub use sched::{
 };
 pub use spawn::CoreGuard;
 pub use yield_fut::YieldNow;
-#[cfg(test)]
-#[path = "../tests/unit/queue.rs"]
-mod test;
+
+#[doc(hidden)]
+pub mod __test_queue {
+  pub use super::{L1_RING_CAP, ready::LIFO_STREAK_MAX};
+  pub use crate::queue::ready::ReadyQueue;
+}

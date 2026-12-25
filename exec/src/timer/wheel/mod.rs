@@ -26,7 +26,9 @@ const SLOT_MASK: u64 = SLOT_PER_LEVEL as u64 - 1;
 /// One base tick of the wheel, in nanoseconds.
 pub const NS_PER_TICK: u64 = 1_000_000;
 /// Non-zero form of [`NS_PER_TICK`], for the tick-typed constructors.
-pub const NS_PER_TICK_NZ: NonZeroU64 = NonZeroU64::new(NS_PER_TICK).unwrap();
+pub const NS_PER_TICK_NZ: NonZeroU64 = NonZeroU64::MIN.saturating_add(NS_PER_TICK - 1);
+
+const _: () = assert!(NS_PER_TICK > 0);
 /// Ticks covered by the whole wheel before a timer replays.
 pub const WHEEL_SPAN: u64 = 1u64 << (BIT_PER_LEVEL * LEVEL_CNT);
 /// Slot sentinel for sub-tick deadlines tracked outside the bitmap levels.

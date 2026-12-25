@@ -73,12 +73,11 @@ impl MockNet {
     // keeps the datagrams already queued, so it shares the send-path autobind
     // and never touches the receive queue.
     self.udp_src_addr(ep_id)?;
-    let ep = self
-      .ep_map
-      .get_mut(&ep_id)
-      .expect("the endpoint was validated just above");
+    let Some(ep) = self.ep_map.get_mut(&ep_id) else {
+      return Err(err(io::ErrorKind::NotConnected, TXT_NO_EP));
+    };
     let EpKind::Udp(udp) = &mut ep.kind else {
-      unreachable!("the endpoint kind was validated just above");
+      return Err(err(io::ErrorKind::InvalidInput, TXT_WRONG_TYPE));
     };
     udp.peer_addr = Some(addr);
     Ok(())

@@ -1,17 +1,20 @@
 //! Windows WTF-8 decoding of malformed continuation bytes.
-//!
-//! `wtf8_to_wide` stays private and compiles on a host only through the
-//! `#[cfg(test)]` `#[path]` include of `src/path.rs`, so these checks keep
-//! their private access without exposing the helper in the public API.
 
-use alloc::vec::Vec;
+#![cfg(all(feature = "std", windows))]
 
-use super::*;
+use hio_trait::wtf8_decode_at;
 
 /// Decodes one byte list through the WTF-8 conversion under test.
 fn decode(byte_li: &[u8]) -> Vec<u16> {
   let mut out = Vec::new();
-  wtf8_to_wide(byte_li, &mut out);
+  let mut i = 0;
+  while i < byte_li.len() {
+    let (head, tail) = wtf8_decode_at(byte_li, &mut i);
+    out.push(head);
+    if let Some(unit) = tail {
+      out.push(unit);
+    }
+  }
   out
 }
 

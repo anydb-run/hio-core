@@ -363,5 +363,7 @@ impl Deref for WakerRef<'_> {
 
 mod inbox;
 
+#[doc(hidden)]
+pub use inbox::__test_waker;
 pub use inbox::{WakeDrainQueue, WakeReturn};
 pub(crate) use inbox::{WakeHook, WakeHookSlot, WakeInbox};

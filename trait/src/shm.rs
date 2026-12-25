@@ -31,10 +31,6 @@ pub enum WaitOutcome {
 /// Portable wait-on-address synchronization primitive.
 pub trait SharedPark {
   /// Parks until woken if `*atom == expected` or `timeout` elapses.
-  #[expect(
-    clippy::disallowed_types,
-    reason = "SharedPark waits directly on a shared AtomicU32 slot"
-  )]
   fn wait_u32(
     &self,
     scope: SyncScope,
@@ -44,17 +40,9 @@ pub trait SharedPark {
   ) -> IoResult<WaitOutcome>;
 
   /// Wakes at most one waiter parked on `atom` under `scope`.
-  #[expect(
-    clippy::disallowed_types,
-    reason = "SharedPark wakes waiters on a shared AtomicU32 slot"
-  )]
   fn wake_one(&self, scope: SyncScope, atom: &AtomicU32) -> IoResult<()>;
 
   /// Wakes every waiter parked on `atom` under `scope`.
-  #[expect(
-    clippy::disallowed_types,
-    reason = "SharedPark wakes waiters on a shared AtomicU32 slot"
-  )]
   fn wake_all(&self, scope: SyncScope, atom: &AtomicU32) -> IoResult<()>;
 }
 

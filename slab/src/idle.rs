@@ -157,6 +157,12 @@ impl<D: IdlePoll, T> PollIdleSet<D, T> {
 
   /// Parks `sock` with `user` metadata, awaiting cancelled in-flight completion if detach initially
   /// reports [`ErrorKind::WouldBlock`].
+  ///
+  /// # Panics
+  ///
+  /// Panics if [`IdlePoll::idle_attach`] fails on a descriptor freshly settled
+  /// by [`IdlePoll::idle_settle_detach`], because the driver consumed the parked
+  /// handle without returning a live socket.
   pub async fn park_settled(
     &mut self,
     driver: &D,

@@ -99,16 +99,16 @@ fn recv_slow<F: Flavor>(
         return pop_after_close(shared).map_err(|_| RecvTimeoutErr::Closed);
       }
     }
-    if let Some(res) = yield_window(shared.cap(), || {
+    if let Ok(res) = yield_window(shared.cap(), (), |()| {
       // SAFETY: the channel handle owns the consumer endpoint for this flavor.
       if let Some(val) = unsafe { shared.inner.queue().try_pop() } {
         shared.on_recv();
-        return Some(Ok(val));
+        return Ok(Ok(val));
       }
       if shared.is_rx_closed() {
-        return Some(pop_after_close(shared).map_err(|_| RecvTimeoutErr::Closed));
+        return Ok(pop_after_close(shared).map_err(|_| RecvTimeoutErr::Closed));
       }
-      None
+      Err(())
     }) {
       return res;
     }
@@ -278,6 +278,13 @@ macro_rules! impl_block_rx {
       #[inline]
       pub fn recv_timeout(&self, dur: Duration) -> Result<F::Item, RecvTimeoutErr> {
         recv_shared(&self.shared, Some(deadline_after(Instant::now(), dur)))
+      }
+
+      /// Reports whether the channel has detected same-core wake locality.
+      #[doc(hidden)]
+      #[inline]
+      pub fn __is_same_core(&self) -> bool {
+        self.shared.is_same_core()
       }
 
       /// Pops up to `max_cnt` available items without blocking into `out_li`; returns count popped.

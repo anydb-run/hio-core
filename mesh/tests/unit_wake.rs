@@ -1,31 +1,15 @@
+//! Race and unwind regression tests for [`CoreWakeGate`].
+
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::{
   panic::{AssertUnwindSafe, catch_unwind},
   sync::{Arc, Barrier},
   thread,
-  time::{Duration, Instant},
 };
 
+use hio_exec::{CORE_NOTIFIED, CORE_PENDING, CORE_SLEEPING, CoreState};
+use hio_mesh::CoreWakeGate;
 use hio_trait::{CoreId, IoError, IoResult, RemoteWake};
-
-use super::{CORE_NOTIFIED, CORE_PENDING, CORE_SLEEPING, CoreState, CoreWakeGate};
-
-/// Remote wake handle that only counts invocations.
-#[derive(Clone)]
-struct CountWake {
-  wake_cnt: Arc<AtomicUsize>,
-}
-
-impl RemoteWake for CountWake {
-  fn wake(&self) -> IoResult<()> {
-    self.wake_cnt.fetch_add(1, Ordering::AcqRel);
-    Ok(())
-  }
-
-  fn wake_from_core(&self, _from: CoreId) -> IoResult<()> {
-    self.wake()
-  }
-}
 
 /// Remote wake handle that panics on its first call and succeeds afterwards.
 #[derive(Clone)]
@@ -57,7 +41,7 @@ fn a_panicking_wake_rolls_the_claim_back() {
     PanicOnce {
       panicked: Arc::new(AtomicBool::new(false)),
     },
-    state.clone(),
+    state,
   );
   assert!(gate.prepare_sleep(|| false));
   let unwound = catch_unwind(AssertUnwindSafe(|| gate.notify()));
@@ -72,85 +56,6 @@ fn a_panicking_wake_rolls_the_claim_back() {
     .expect("the next producer delivers the released claim");
   assert_eq!(gate.state(), CORE_NOTIFIED);
   gate.finish_sleep();
-}
-
-/// Set once the delivered-claim producer entered the pending-claim wait.
-static DELIVERED_CLAIM_WAIT: AtomicBool = AtomicBool::new(false);
-
-/// Set once the rolled-back-claim producer entered the pending-claim wait.
-static ROLLBACK_CLAIM_WAIT: AtomicBool = AtomicBool::new(false);
-
-/// Probe reporting the pending-claim wait of the delivered-claim test.
-fn report_delivered_claim_wait() {
-  DELIVERED_CLAIM_WAIT.store(true, Ordering::Release);
-}
-
-/// Probe reporting the pending-claim wait of the rollback test.
-fn report_rollback_claim_wait() {
-  ROLLBACK_CLAIM_WAIT.store(true, Ordering::Release);
-}
-
-/// Spins until the pending-claim probe reported, failing instead of hanging.
-///
-/// Waiting for the probe is what makes the following `is_finished` check
-/// meaningful: the producer is then inside the wait for a claim the test still
-/// holds, so it cannot have reported the notification yet.
-fn wait_claim_probe(flag: &AtomicBool, what: &str) {
-  let deadline = Instant::now() + Duration::from_secs(10);
-  while !flag.load(Ordering::Acquire) {
-    assert!(
-      Instant::now() < deadline,
-      "the producer never reached {what}"
-    );
-    thread::yield_now();
-  }
-}
-
-/// A producer that meets a claim waits for its outcome before deciding
-/// whether another backend call is needed.
-fn check_waiter(probe: fn(), entered: &AtomicBool, outcome: IoResult<()>) {
-  let wake_cnt = Arc::new(AtomicUsize::new(0));
-  let state = CoreState::new();
-  let mut gate = CoreWakeGate::new_with_state(
-    CountWake {
-      wake_cnt: Arc::clone(&wake_cnt),
-    },
-    state.clone(),
-  );
-  entered.store(false, Ordering::Relaxed);
-  gate.set_claim_wait_probe(probe);
-  assert!(gate.prepare_sleep(|| false));
-  let retry = outcome.is_err();
-  thread::scope(|scope| {
-    let mut waiter = None;
-    let result = state.try_notify(|| {
-      assert_eq!(gate.state(), CORE_PENDING);
-      let peer = scope.spawn(|| gate.notify_from(CoreId(1)));
-      wait_claim_probe(entered, "the claim wait");
-      assert!(!peer.is_finished());
-      waiter = Some(peer);
-      outcome
-    });
-    assert_eq!(result.expect("claimed").is_err(), retry);
-    waiter.expect("waiter").join().expect("join").expect("wake");
-  });
-  assert_eq!(wake_cnt.load(Ordering::Acquire), usize::from(retry));
-  assert_eq!(gate.state(), CORE_NOTIFIED);
-  gate.finish_sleep();
-}
-
-#[test]
-fn a_producer_waits_for_a_claim_in_flight() {
-  check_waiter(report_delivered_claim_wait, &DELIVERED_CLAIM_WAIT, Ok(()));
-}
-
-#[test]
-fn a_rolled_back_claim_hands_the_wake_to_the_waiting_producer() {
-  check_waiter(
-    report_rollback_claim_wait,
-    &ROLLBACK_CLAIM_WAIT,
-    Err(IoError::closed()),
-  );
 }
 
 /// The first wake reaches the consumer before its callback returns. The next

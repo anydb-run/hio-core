@@ -511,7 +511,3 @@ impl<'a> TryFrom<&'a Path> for PathView<'a> {
     }
   }
 }
-
-#[cfg(all(test, windows))]
-#[path = "../tests/unit/path.rs"]
-mod test;

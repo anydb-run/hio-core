@@ -1,6 +1,9 @@
 //! Two-phase startup rendezvous shared by the coordinator and every shard thread.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::{
+  sync::{Arc, Mutex, MutexGuard, PoisonError},
+  thread::{self, Thread},
+};
 
 use hio_trait::{ErrorKind, IoError};
 
@@ -29,7 +32,6 @@ pub(super) enum StartupVerdict {
 /// Shared rendezvous coordinating two-phase startup and rollback across N shards.
 pub(super) struct StartupSync {
   state: Mutex<StartupState>,
-  pub(super) cond: Condvar,
 }
 
 pub(super) struct StartupState {
@@ -39,6 +41,8 @@ pub(super) struct StartupState {
   pub(super) phase2_ready: usize,
   pub(super) phase2_failed: bool,
   pub(super) verdict: StartupVerdict,
+  /// Threads currently parked awaiting a phase transition or abort verdict.
+  waiter_li: Vec<Thread>,
   /// Display of the first failure recorded during startup; the coordinator
   /// reports it instead of a bare failure flag.
   first_err: Option<String>,
@@ -49,10 +53,6 @@ pub(super) struct StartupState {
 }
 
 impl StartupSync {
-  #[expect(
-    clippy::disallowed_methods,
-    reason = "the shard startup rendezvous blocks the spawning thread until every core reports"
-  )]
   pub(super) fn new() -> Self {
     Self {
       state: Mutex::new(StartupState {
@@ -62,26 +62,32 @@ impl StartupSync {
         phase2_ready: 0,
         phase2_failed: false,
         verdict: StartupVerdict::Pending,
+        waiter_li: Vec::new(),
         first_err: None,
         first_kind: ErrorKind::Other,
         first_src: None,
       }),
-      cond: Condvar::new(),
     }
   }
 
   pub(super) fn lock(&self) -> MutexGuard<'_, StartupState> {
-    self.state.lock().expect("sharded startup mutex poisoned")
+    self.state.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  pub(super) fn notify_all(state: &mut StartupState) {
+    for waiter in state.waiter_li.drain(..) {
+      waiter.unpark();
+    }
   }
 
   pub(super) fn wait<'a>(
-    &self,
-    state: MutexGuard<'a, StartupState>,
+    &'a self,
+    mut state: MutexGuard<'a, StartupState>,
   ) -> MutexGuard<'a, StartupState> {
-    self
-      .cond
-      .wait(state)
-      .expect("sharded startup mutex poisoned")
+    state.waiter_li.push(thread::current());
+    drop(state);
+    thread::park();
+    self.lock()
   }
 
   /// Records why startup failed; the first reason wins and later ones keep it.
@@ -129,7 +135,7 @@ impl StartupSync {
     }
     state.phase2_failed = true;
     state.verdict = StartupVerdict::Abort;
-    self.cond.notify_all();
+    Self::notify_all(&mut state);
   }
 
   /// Same as [`Self::fail`] for a coordinator that already holds the lock.
@@ -137,7 +143,7 @@ impl StartupSync {
     state.phase1_failed = true;
     state.phase2_failed = true;
     state.verdict = StartupVerdict::Abort;
-    self.cond.notify_all();
+    Self::notify_all(state);
   }
 }
 

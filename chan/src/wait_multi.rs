@@ -630,6 +630,18 @@ impl WaitReg for MultiWait {
   }
 }
 
-#[cfg(test)]
-#[path = "../tests/unit/wait_multi.rs"]
-mod test;
+impl MultiWait {
+  /// Returns `true` when the registry lock is currently free.
+  #[doc(hidden)]
+  #[inline]
+  pub fn __is_unlocked(&self) -> bool {
+    self.inner.try_lock().is_some()
+  }
+
+  /// Test-only forwarder for `sync_sel_armed`.
+  #[doc(hidden)]
+  #[inline]
+  pub fn __sync_sel_armed(&self) {
+    self.sync_sel_armed();
+  }
+}

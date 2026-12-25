@@ -149,8 +149,7 @@ impl CoreInner {
 fn system_epoch_us() -> u64 {
   let micros = SystemTime::now()
     .duration_since(UNIX_EPOCH)
-    .expect("system clock predates UNIX_EPOCH")
-    .as_micros();
+    .map_or(0, |dur| dur.as_micros());
   // Microseconds since UNIX_EPOCH overflow u64 only past year 584,942; saturating
   // preserves monotonicity at the upper boundary.
   u64::try_from(micros).unwrap_or(u64::MAX)

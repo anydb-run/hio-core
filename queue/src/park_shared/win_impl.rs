@@ -5,7 +5,12 @@ use core::{
   sync::atomic::{AtomicU32, Ordering, fence},
   time::Duration,
 };
-use std::{io, sync::Mutex, thread, time::Instant};
+use std::{
+  io,
+  sync::{Mutex, PoisonError},
+  thread,
+  time::Instant,
+};
 
 use hio_trait::{ErrorKind, IoError, IoResult, WaitOutcome};
 use ihash::{HashMap, HashMapExt};
@@ -68,7 +73,7 @@ impl SemCache {
 
   /// Opens or creates the named semaphore for `(bucket, slot)` and caches it.
   fn handle(&self, hash: u64, bucket: usize, slot: u8) -> IoResult<usize> {
-    let mut guard = self.0.lock().expect("park semaphore cache poisoned");
+    let mut guard = self.0.lock().unwrap_or_else(PoisonError::into_inner);
     let key: SemKey = (bucket, slot);
     if let Some(&handle) = guard.get(&key) {
       return Ok(handle);
@@ -100,7 +105,7 @@ impl SemCache {
 
 impl Drop for SemCache {
   fn drop(&mut self) {
-    let map = self.0.get_mut().expect("park semaphore cache poisoned");
+    let map = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
     for (_, handle) in map.drain() {
       // SAFETY: every cached handle was opened by `SemCache::handle` and this
       // drop has exclusive access, so no waiter can be inside a wait on it.

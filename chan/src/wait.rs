@@ -20,8 +20,6 @@ pub use node::{BlockNode, WaitNode};
 pub(crate) use node::{WaitHandle, node_waker, replace_wait_handle};
 pub use reg::WaitReg;
 pub use single::SingleWait;
-#[cfg(test)]
-use single::{SW_EMPTY, SW_FUTEX};
 
 pub(crate) const NODE_INIT: u8 = 0;
 pub(crate) const NODE_WAIT: u8 = 1;
@@ -83,7 +81,3 @@ pub(crate) fn current_tid() -> u64 {
     next
   })
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/wait.rs"]
-mod test;

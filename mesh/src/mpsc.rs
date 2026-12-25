@@ -124,8 +124,8 @@ impl InboxWaker {
             return;
           }
         }
-        WAKER_WAKING => spin_loop(),
-        _ => unreachable!(),
+        WAKER_WAKING | WAKER_REGISTERING => spin_loop(),
+        _ => spin_loop(),
       }
     }
   }
@@ -153,8 +153,8 @@ impl InboxWaker {
             return;
           }
         }
-        WAKER_WAKING => spin_loop(),
-        _ => unreachable!(),
+        WAKER_WAKING | WAKER_REGISTERING => spin_loop(),
+        _ => spin_loop(),
       }
     }
   }

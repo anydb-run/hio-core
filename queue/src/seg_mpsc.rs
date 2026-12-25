@@ -10,6 +10,7 @@ use alloc::boxed::Box;
 use core::{
   cell::{Cell, UnsafeCell},
   fmt,
+  hint::unreachable_unchecked,
   mem::{ManuallyDrop, MaybeUninit},
   ptr::{self, NonNull},
   sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering},
@@ -532,7 +533,12 @@ impl<T, const SPARE: usize> RawSelectQueue for MpscSeg<T, SPARE> {
   #[inline]
   unsafe fn read_token(&self, _token: Self::Token) -> T {
     // SAFETY: `read_token` is the single consumer of the claimed slot.
-    unsafe { self.try_pop() }.expect("MpscSeg token must read valid item")
+    let Some(item) = (unsafe { self.try_pop() }) else {
+      debug_assert!(false, "MpscSeg token must read valid item");
+      // SAFETY: `token` came from `try_select` on this single consumer.
+      unsafe { unreachable_unchecked() }
+    };
+    item
   }
 }
 

@@ -532,7 +532,3 @@ where
     unsafe { NonNull::new_unchecked(raw.cast::<TaskHdr>()) }
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/task.rs"]
-mod test;

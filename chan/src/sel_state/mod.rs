@@ -145,6 +145,13 @@ impl SelState {
     }
   }
 
+  /// Test-only forwarder for `check_slot`.
+  #[doc(hidden)]
+  #[inline]
+  pub const fn __check_slot(slot_idx: usize) -> Result<(), SelectError> {
+    Self::check_slot(slot_idx)
+  }
+
   /// Ensures bitmap storage exists for an accepted `slot_idx`.
   pub(crate) fn ensure_slot(&self, slot_idx: usize) {
     let need_word_cnt = (slot_idx >> 6) + 1;

@@ -122,6 +122,11 @@ impl<K: OpKind> Unpin for MockBufFuture<'_, K> {}
 impl<K: OpKind> Future for MockBufFuture<'_, K> {
   type Output = K::Output;
 
+  /// Polls this mock I/O operation to completion.
+  ///
+  /// # Panics
+  ///
+  /// Panics if polled again after returning [`Poll::Ready`].
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
     let done = match this.core.poll_done(cx) {

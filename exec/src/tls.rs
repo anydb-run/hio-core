@@ -19,19 +19,13 @@
 #[cfg(not(feature = "std"))]
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-#[cfg(not(feature = "std"))]
-#[expect(
-  clippy::disallowed_types,
-  reason = "single-core bare TLS hook published once at firmware init"
-)]
-use core::sync::atomic::AtomicPtr;
 use core::{
   cell::{Cell, RefCell},
   ptr::NonNull,
 };
-#[cfg(not(feature = "std"))]
-use core::{ptr, sync::atomic::Ordering};
 
+#[cfg(not(feature = "std"))]
+use hio_queue::RetireSlot;
 use hio_trait::CoreId;
 
 use crate::{
@@ -175,7 +169,6 @@ fn take_next(cell: &Cell<u64>) -> u64 {
 ///
 /// The slot is initialized on first access by the core that owns it and never
 /// moves, so a firmware can place it in a static array indexed by core id.
-#[cfg(any(test, not(feature = "std")))]
 pub struct BareCoreTlsSlot {
   /// State of the owning core, already initialized in static memory.
   state: ExecTlsState,
@@ -184,10 +177,8 @@ pub struct BareCoreTlsSlot {
 // SAFETY: the platform contract is that only the owning core ever reaches a
 // slot, and every field is single-thread state. Publishing the slot in a static
 // therefore never lets two cores share one `ExecTlsState`.
-#[cfg(any(test, not(feature = "std")))]
 unsafe impl Sync for BareCoreTlsSlot {}
 
-#[cfg(any(test, not(feature = "std")))]
 impl BareCoreTlsSlot {
   /// Creates the initialized state of one core in static memory.
   #[inline]
@@ -204,7 +195,6 @@ impl BareCoreTlsSlot {
   }
 }
 
-#[cfg(any(test, not(feature = "std")))]
 impl Default for BareCoreTlsSlot {
   #[inline]
   fn default() -> Self {
@@ -271,26 +261,17 @@ std::thread_local! {
 }
 
 /// Callback that names the running bare core and hands out its TLS slot.
-#[cfg(any(test, not(feature = "std")))]
 #[derive(Clone, Copy)]
-struct BareTlsHook {
+pub(crate) struct BareTlsHook {
   /// Returns the running core identifier.
   cur_core_id: fn() -> usize,
   /// Returns the slot owned by a core identifier.
   slot_of: fn(usize) -> *mut BareCoreTlsSlot,
 }
 
-/// Registered bare TLS hook, or a null pointer while the built-in fallback is in use.
-///
-/// The hook is a pair of plain function pointers published once by the
-/// firmware, so a single acquire load reads it on every executor operation
-/// instead of taking a spin lock.
+/// Registered bare TLS hook, or empty while the built-in fallback is in use.
 #[cfg(not(feature = "std"))]
-#[expect(
-  clippy::disallowed_types,
-  reason = "single-core bare TLS hook published once at firmware init"
-)]
-static BARE_HOOK: AtomicPtr<BareTlsHook> = AtomicPtr::new(ptr::null_mut());
+static BARE_HOOK: RetireSlot<BareTlsHook> = RetireSlot::empty();
 
 /// Built-in slot used when no platform hook was registered.
 ///
@@ -309,18 +290,13 @@ pub fn register_bare_tls_hook(
   cur_core_id: fn() -> usize,
   slot_of: fn(usize) -> *mut BareCoreTlsSlot,
 ) {
-  let hook = Box::into_raw(Box::new(BareTlsHook {
+  let _ = BARE_HOOK.replace(Box::new(BareTlsHook {
     cur_core_id,
     slot_of,
   }));
-  // Registration runs once during firmware setup. A replaced hook is leaked
-  // instead of freed, so a reader that already loaded the old pointer can
-  // never observe freed memory.
-  let _prev = BARE_HOOK.swap(hook, Ordering::Release);
 }
 
 /// Resolves the slot of the calling core from a registered hook or a fallback.
-#[cfg(any(test, not(feature = "std")))]
 #[inline]
 fn resolve_slot(hook: Option<BareTlsHook>, fallback: *mut BareCoreTlsSlot) -> *mut BareCoreTlsSlot {
   match hook {
@@ -336,15 +312,54 @@ fn bare_slot() -> *mut BareCoreTlsSlot {
   // documented single-core configuration, and it is never written through the
   // returned pointer: the slot already holds its const-initialized state.
   let fallback = (&raw const FALLBACK_SLOT).cast_mut();
-  let hook = BARE_HOOK.load(Ordering::Acquire);
+  let hook = BARE_HOOK.load();
   if hook.is_null() {
     return fallback;
   }
-  // SAFETY: registration publishes a leaked, never-freed hook with a release
-  // store, so the acquire load above yields a live value.
+  // SAFETY: `RetireSlot::load` stays valid until the slot is closed or dropped,
+  // and this static slot is never closed.
   resolve_slot(Some(unsafe { *hook }), fallback)
 }
 
-#[cfg(test)]
-#[path = "../tests/unit/tls.rs"]
-mod test;
+#[doc(hidden)]
+pub mod __test_tls {
+  use super::{
+    BareCoreTlsSlot, BareTlsHook, current_owner_id, resolve_slot, try_current_owner_id, with_state,
+  };
+
+  pub fn slot_next_ctx_id(slot: &BareCoreTlsSlot) -> u32 {
+    slot.state().next_ctx_id()
+  }
+
+  pub fn slot_owner_id(slot: &BareCoreTlsSlot) -> u64 {
+    slot.state().owner_id()
+  }
+
+  pub fn slot_clear_cur_and_owner(slot: &BareCoreTlsSlot) {
+    slot.state().cur_task().set(None);
+    slot.state().owner_id.set(0);
+  }
+
+  pub type HookPair = (fn() -> usize, fn(usize) -> *mut BareCoreTlsSlot);
+
+  pub fn resolve(hook: Option<HookPair>, fallback: *mut BareCoreTlsSlot) -> *mut BareCoreTlsSlot {
+    resolve_slot(
+      hook.map(|(cur_core_id, slot_of)| BareTlsHook {
+        cur_core_id,
+        slot_of,
+      }),
+      fallback,
+    )
+  }
+
+  pub fn check_with_state() {
+    let id = with_state(|state| state.owner_id()).unwrap_or(0);
+    assert_ne!(id, 0);
+    assert_eq!(id, current_owner_id());
+    assert_eq!(try_current_owner_id(), Some(id));
+    let ctx = with_state(|state| state.next_ctx_id()).unwrap_or(0);
+    let next = with_state(|state| state.core_ctx().get()).flatten();
+    assert!(next.is_none());
+    assert!(ctx >= 1);
+  }
+}

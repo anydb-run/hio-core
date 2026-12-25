@@ -39,10 +39,6 @@ pub(super) fn current_shard_service<T: 'static>(id: u64) -> Option<Rc<T>> {
   SHARD_SLOT_LI.with(|li| {
     let li = li.borrow();
     let (_, any) = li.iter().find(|(k, _)| *k == id)?;
-    Some(
-      Rc::clone(any)
-        .downcast::<T>()
-        .expect("a shard registers its service under its unique id"),
-    )
+    Rc::clone(any).downcast::<T>().ok()
   })
 }

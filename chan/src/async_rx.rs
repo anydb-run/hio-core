@@ -157,6 +157,11 @@ impl<'a, F: Flavor> RecvFut<'a, F> {
 impl<F: Flavor> Future for RecvFut<'_, F> {
   type Output = Result<F::Item, RecvErr>;
 
+  /// Polls this receive future to completion.
+  ///
+  /// # Panics
+  ///
+  /// Panics if polled again after returning [`Poll::Ready`].
   #[inline(always)]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     // SAFETY: `node_init`, `registered`, and `completed` are unpinned metadata; initialized `node` stays pinned.
@@ -268,6 +273,13 @@ macro_rules! impl_async_rx {
       #[inline]
       pub fn try_recv_batch(&self, out_li: &mut Vec<F::Item>, max_cnt: usize) -> usize {
         recv_batch_shared(&self.shared, out_li, max_cnt)
+      }
+
+      /// Reports whether the channel has detected same-core wake locality.
+      #[doc(hidden)]
+      #[inline]
+      pub fn __is_same_core(&self) -> bool {
+        self.shared.is_same_core()
       }
     }
 

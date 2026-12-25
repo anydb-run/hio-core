@@ -37,6 +37,8 @@ use crate::{
 /// internal refund caps at this value so a destructor can never panic.
 pub const MAX_PERMIT: usize = usize::MAX >> 1;
 
+const _: () = assert!(MAX_PERMIT <= usize::MAX / 2);
+
 /// Panic message of an acquire request larger than [`MAX_PERMIT`].
 const REQ_EXCEED_MSG: &str = "a semaphore request may not exceed MAX_PERMIT permits";
 
@@ -458,7 +460,7 @@ pub fn try_acquire_pair<'a>(
   assert!(na <= MAX_PERMIT, "{}", REQ_EXCEED_MSG);
   assert!(nb <= MAX_PERMIT, "{}", REQ_EXCEED_MSG);
   if ptr::eq(a, b) {
-    let total = na.checked_add(nb).expect(REQ_EXCEED_MSG);
+    let total = na + nb;
     let mut both = a.try_acquire(total)?;
     // `both.cnt == total == na + nb >= nb`, so splitting `nb` off always succeeds.
     let second = SemaphorePermit { sem: b, cnt: nb };
@@ -493,7 +495,7 @@ pub async fn acquire_pair<'a>(
   assert!(na <= MAX_PERMIT, "{}", REQ_EXCEED_MSG);
   assert!(nb <= MAX_PERMIT, "{}", REQ_EXCEED_MSG);
   if ptr::eq(a, b) {
-    let total = na.checked_add(nb).expect(REQ_EXCEED_MSG);
+    let total = na + nb;
     let mut both = a.acquire(total).await?;
     // `both.cnt == total == na + nb >= nb`, so splitting `nb` off always succeeds.
     let second = SemaphorePermit { sem: b, cnt: nb };

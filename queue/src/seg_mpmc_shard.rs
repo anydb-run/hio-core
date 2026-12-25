@@ -42,6 +42,7 @@
 use core::{
   cell::Cell,
   fmt,
+  hint::unreachable_unchecked,
   sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -284,19 +285,16 @@ impl<T> RawSelectQueue for MpmcShardSeg<T> {
     let idx = packed >> LANE_SHIFT;
     let off = packed & OFFSET_MASK;
     debug_assert!(idx < SHARD_CNT, "lane index out of range");
-    let lane = self
-      .shard
-      .lane_loaded(idx)
-      .expect("selected lane must be installed");
+    let Some(lane) = self.shard.lane_loaded(idx) else {
+      debug_assert!(false, "selected lane must be installed");
+      // SAFETY: `token` came from `try_select` on this queue, so `idx` is installed.
+      unsafe { unreachable_unchecked() }
+    };
     // SAFETY: the token came from `try_select` on this queue, so `(raw, off)`
     // is that installed lane's own token.
     unsafe { lane.read_token((raw, off)) }
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/seg_mpmc_shard.rs"]
-mod tests;
 
 impl<T> MultiProducer for MpmcShardSeg<T> {}
 impl<T> MultiConsumer for MpmcShardSeg<T> {}

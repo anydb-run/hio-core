@@ -207,7 +207,3 @@ pub fn null_async() -> (CloseHandle<Null>, MAsyncRx<Null>) {
     MAsyncRx::from_shared(shared),
   )
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/mpmc.rs"]
-mod test;

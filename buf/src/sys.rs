@@ -78,7 +78,7 @@ pub(crate) fn round_down_with(len: usize, page: usize) -> usize {
   len - len % page
 }
 
-/// Maps one page-aligned chunk of `byte_len` writable bytes.
+/// Maps one page-aligned chunk described by `layout`.
 ///
 /// Returns a non-null pointer owned by the caller. The whole chunk reads as
 /// zero until it is written, because the kernel only maps zero-filled anonymous
@@ -86,12 +86,12 @@ pub(crate) fn round_down_with(len: usize, page: usize) -> usize {
 /// out-of-memory condition aborts through [`handle_alloc_error`], so the result
 /// never needs a null check.
 ///
-/// # Panics
-/// Panics when `byte_len` is zero or its page-rounded layout overflows.
-pub(crate) fn alloc_chunk(byte_len: usize) -> *mut u8 {
-  assert!(byte_len > 0, "a chunk needs at least one byte");
-  let layout =
-    Layout::from_size_align(byte_len, ALIGN_4K).expect("chunk layout overflows the address space");
+/// # Safety
+///
+/// `layout.size()` must be non-zero.
+pub(crate) unsafe fn alloc_chunk(layout: Layout) -> *mut u8 {
+  let byte_len = layout.size();
+  debug_assert!(byte_len > 0, "a chunk needs at least one byte");
   #[cfg(all(unix, not(miri)))]
   {
     use libc::{MAP_ANON, MAP_FAILED, MAP_PRIVATE, PROT_READ, PROT_WRITE, mmap};

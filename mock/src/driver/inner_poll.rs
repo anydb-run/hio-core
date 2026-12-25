@@ -1,10 +1,14 @@
 //! Slot polling, side-result pickup, and cancellation helpers for [`MockInner`].
 
-use std::task::{Poll, Waker};
+use std::{
+  io,
+  task::{Poll, Waker},
+};
 
 use hio_slab::{SlotKey, SlotState};
 
 use super::{MockInner, OpDone, PendingStale, SideResult};
+use crate::error::err;
 
 impl MockInner {
   /// Polls one slot, registering `waker` while the operation is in flight.
@@ -26,13 +30,25 @@ impl MockInner {
           let _ = slot.take_result();
         }
         SlotState::Orphan | SlotState::OrphanNotif => return (Poll::Pending, None),
-        // A future only polls its own live slot; a freed one means the mock
-        // completion/cleanup state machine is broken.
         SlotState::Free => {
-          unreachable!("a polled slot vanished before its future observed completion")
+          return (
+            Poll::Ready(Err(err(
+              io::ErrorKind::Other,
+              "polled slot vanished before completion",
+            ))),
+            None,
+          );
         }
       },
-      None => unreachable!("a polled slot vanished before its future observed completion"),
+      None => {
+        return (
+          Poll::Ready(Err(err(
+            io::ErrorKind::Other,
+            "polled slot vanished before completion",
+          ))),
+          None,
+        );
+      }
     }
     if self.slab.free(key) {
       self.maybe_stale(key);
@@ -42,10 +58,12 @@ impl MockInner {
 
   /// Removes the payload stored for `key`.
   pub(super) fn take_side(&mut self, key: SlotKey) -> SideResult {
-    self
-      .side_res_map
-      .remove(&key)
-      .expect("completed slot without a side result")
+    self.side_res_map.remove(&key).unwrap_or_else(|| {
+      Err(err(
+        io::ErrorKind::Other,
+        "completed slot without side result",
+      ))
+    })
   }
 
   /// Abandons the future of `key`, handing `buf` to the slot when still live.
@@ -93,7 +111,7 @@ impl MockInner {
         // The result owns any new handle until its future takes delivery.
         match self.side_res_map.remove(&key) {
           Some(Ok(OpDone::File(id))) => {
-            self.fs.file_close(id).expect("unclaimed file is open");
+            let _ = self.fs.file_close(id);
           }
           Some(Ok(OpDone::Accept(id, _))) => {
             self.close_ep(id);

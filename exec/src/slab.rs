@@ -20,7 +20,7 @@ use alloc::alloc::{alloc, dealloc, handle_alloc_error};
 use core::{
   alloc::Layout,
   cell::Cell,
-  mem::size_of,
+  mem::{MaybeUninit, size_of},
   ptr::{self, NonNull, copy_nonoverlapping},
 };
 
@@ -91,13 +91,40 @@ unsafe fn set_next(block: *mut u8, next: *mut u8) {
 #[repr(C)]
 struct PageHdr {
   /// Previous page of the arena list.
-  prev: *mut PageHdr,
+  prev: *mut u8,
   /// Next page of the arena list.
-  next: *mut PageHdr,
+  next: *mut u8,
   /// Head of this page's free block list.
   free_head: *mut u8,
   /// Blocks currently linked in [`Self::free_head`].
   avail: usize,
+}
+
+const _: () = assert!(size_of::<PageHdr>() <= PAGE_HDR_SIZE);
+
+/// Reads the header stored at `page` without creating an aligned reference.
+///
+/// # Safety
+///
+/// `page` must point to a live page header initialized by [`write_hdr`].
+#[inline]
+unsafe fn read_hdr(page: *const u8) -> PageHdr {
+  let mut hdr = MaybeUninit::<PageHdr>::uninit();
+  // SAFETY: `page` holds an initialized `PageHdr` and `hdr` is writable for `size_of::<PageHdr>()`.
+  unsafe { copy_nonoverlapping(page, hdr.as_mut_ptr().cast::<u8>(), size_of::<PageHdr>()) };
+  // SAFETY: the copy initialized every byte of `hdr`.
+  unsafe { hdr.assume_init() }
+}
+
+/// Writes `hdr` into the base of `page` without creating an aligned reference.
+///
+/// # Safety
+///
+/// `page` must point to at least `PAGE_HDR_SIZE` writable bytes.
+#[inline]
+unsafe fn write_hdr(page: *mut u8, hdr: PageHdr) {
+  // SAFETY: `hdr` is valid for `size_of::<PageHdr>()` bytes and `page` is writable.
+  unsafe { copy_nonoverlapping((&raw const hdr).cast::<u8>(), page, size_of::<PageHdr>()) };
 }
 
 /// Number of blocks one page of `class` holds.
@@ -116,20 +143,15 @@ fn page_layout() -> Layout {
 /// Allocates one page of `class` with every block linked into its free list.
 #[cold]
 #[inline(never)]
-#[expect(
-  clippy::cast_ptr_alignment,
-  reason = "`page_layout` is aligned to PAGE_SIZE, so the block is page aligned"
-)]
-unsafe fn page_new(class: usize) -> *mut PageHdr {
+unsafe fn page_new(class: usize) -> *mut u8 {
   // SAFETY: `page_layout` is a valid layout, so the call returns a page-aligned
   // block or a null pointer.
-  let raw = unsafe { alloc(page_layout()) }.cast::<PageHdr>();
-  if raw.is_null() {
+  let base = unsafe { alloc(page_layout()) };
+  if base.is_null() {
     handle_alloc_error(page_layout());
   }
   let cnt = block_cnt(class);
   let block_size = CLASS_SIZE_LI[class];
-  let base = raw.cast::<u8>();
   let mut free_head: *mut u8 = ptr::null_mut();
   let mut idx = cnt;
   while idx > 0 {
@@ -141,16 +163,19 @@ unsafe fn page_new(class: usize) -> *mut PageHdr {
     unsafe { set_next(block, free_head) };
     free_head = block;
   }
-  // SAFETY: `raw` is a live page and the header stays inside its first bytes.
+  // SAFETY: `base` is a live page and the header stays inside its first bytes.
   unsafe {
-    raw.write(PageHdr {
-      prev: ptr::null_mut(),
-      next: ptr::null_mut(),
-      free_head,
-      avail: cnt,
-    })
+    write_hdr(
+      base,
+      PageHdr {
+        prev: ptr::null_mut(),
+        next: ptr::null_mut(),
+        free_head,
+        avail: cnt,
+      },
+    )
   };
-  raw
+  base
 }
 
 /// Returns one page to the global allocator.
@@ -158,15 +183,15 @@ unsafe fn page_new(class: usize) -> *mut PageHdr {
 /// # Safety
 ///
 /// `page` must come from [`page_new`] and no live value may use its blocks.
-unsafe fn page_free(page: *mut PageHdr) {
+unsafe fn page_free(page: *mut u8) {
   // SAFETY: the page came from `page_new` with the same layout.
-  unsafe { dealloc(page.cast::<u8>(), page_layout()) };
+  unsafe { dealloc(page, page_layout()) };
 }
 
 /// Arena of one size class: every page with at least one free block.
 struct ClassArena {
   /// Head of the page list.
-  page_li: *mut PageHdr,
+  page_li: *mut u8,
 }
 
 // SAFETY: the arena only stores page pointers, and every access is serialized
@@ -194,7 +219,7 @@ impl ClassArena {
       self.page_li = page;
     }
     // SAFETY: `page` is a live page of this class.
-    let hdr = unsafe { &mut *page };
+    let mut hdr = unsafe { read_hdr(page) };
     let block = hdr.free_head;
     // SAFETY: a page in the list always has at least one free block.
     hdr.free_head = unsafe { next_of(block) };
@@ -204,11 +229,16 @@ impl ClassArena {
       self.page_li = next;
       if !next.is_null() {
         // SAFETY: `next` is a live page header of this list.
-        unsafe { (*next).prev = ptr::null_mut() };
+        let mut next_hdr = unsafe { read_hdr(next) };
+        next_hdr.prev = ptr::null_mut();
+        // SAFETY: `next` is live and writable.
+        unsafe { write_hdr(next, next_hdr) };
       }
       hdr.prev = ptr::null_mut();
       hdr.next = ptr::null_mut();
     }
+    // SAFETY: `page` is live and writable.
+    unsafe { write_hdr(page, hdr) };
     block
   }
 
@@ -218,14 +248,18 @@ impl ClassArena {
   ///
   /// `page` must be a live unlinked page header and the arena lock must be held.
   #[inline]
-  unsafe fn link_front(&mut self, page: *mut PageHdr) {
+  unsafe fn link_front(&mut self, page: *mut u8) {
     let old = self.page_li;
     // SAFETY: `page` is live and unlinked; `old`, when non-null, is the live head.
     unsafe {
-      (*page).prev = ptr::null_mut();
-      (*page).next = old;
+      let mut hdr = read_hdr(page);
+      hdr.prev = ptr::null_mut();
+      hdr.next = old;
+      write_hdr(page, hdr);
       if !old.is_null() {
-        (*old).prev = page;
+        let mut old_hdr = read_hdr(old);
+        old_hdr.prev = page;
+        write_hdr(old, old_hdr);
       }
     }
     self.page_li = page;
@@ -237,21 +271,27 @@ impl ClassArena {
   ///
   /// `page` must currently be linked in `self.page_li` and the arena lock must be held.
   #[inline]
-  unsafe fn unlink(&mut self, page: *mut PageHdr) {
+  unsafe fn unlink(&mut self, page: *mut u8) {
     // SAFETY: `page` and its non-null neighbors are live headers in this list.
     unsafe {
-      let prev = (*page).prev;
-      let next = (*page).next;
+      let mut hdr = read_hdr(page);
+      let prev = hdr.prev;
+      let next = hdr.next;
       if !prev.is_null() {
-        (*prev).next = next;
+        let mut prev_hdr = read_hdr(prev);
+        prev_hdr.next = next;
+        write_hdr(prev, prev_hdr);
       } else {
         self.page_li = next;
       }
       if !next.is_null() {
-        (*next).prev = prev;
+        let mut next_hdr = read_hdr(next);
+        next_hdr.prev = prev;
+        write_hdr(next, next_hdr);
       }
-      (*page).prev = ptr::null_mut();
-      (*page).next = ptr::null_mut();
+      hdr.prev = ptr::null_mut();
+      hdr.next = ptr::null_mut();
+      write_hdr(page, hdr);
     }
   }
 
@@ -264,29 +304,28 @@ impl ClassArena {
   ///
   /// `block` must be a live class block of `class` that no value uses any more,
   /// and the caller must hold the arena lock of `class`.
-  #[expect(
-    clippy::cast_ptr_alignment,
-    reason = "a class block lies inside a page aligned to PAGE_SIZE"
-  )]
-  unsafe fn give_collect(&mut self, class: usize, block: *mut u8, free_li: &mut *mut PageHdr) {
+  unsafe fn give_collect(&mut self, class: usize, block: *mut u8, free_li: &mut *mut u8) {
     // SAFETY: the block was carved from a page aligned to `PAGE_SIZE`, so the
     // masked address stays inside the same allocation and keeps its provenance.
-    let page = block.map_addr(|addr| addr & PAGE_MASK).cast::<PageHdr>();
-    // SAFETY: the masked address names the live page `block` belongs to, and
-    // raw pointer accesses avoid aliasing with `link_front` and `unlink`.
+    let page = block.map_addr(|addr| addr & PAGE_MASK);
+    // SAFETY: the masked address names the live page `block` belongs to.
     unsafe {
-      let was_full = (*page).avail == 0;
-      set_next(block, (*page).free_head);
-      (*page).free_head = block;
-      let avail = (*page).avail + 1;
-      (*page).avail = avail;
+      let mut hdr = read_hdr(page);
+      let was_full = hdr.avail == 0;
+      set_next(block, hdr.free_head);
+      hdr.free_head = block;
+      let avail = hdr.avail + 1;
+      hdr.avail = avail;
+      write_hdr(page, hdr);
       if was_full {
         self.link_front(page);
       }
       if avail == block_cnt(class) {
         self.unlink(page);
         // Reuse `next` as an intrusive singly linked list of pages to free unlocked.
-        (*page).next = *free_li;
+        let mut hdr = read_hdr(page);
+        hdr.next = *free_li;
+        write_hdr(page, hdr);
         *free_li = page;
       }
     }
@@ -301,10 +340,10 @@ impl ClassArena {
 /// fully empty with no live references.
 #[cold]
 #[inline(never)]
-unsafe fn free_page_li(mut head: *mut PageHdr) {
+unsafe fn free_page_li(mut head: *mut u8) {
   while !head.is_null() {
     // SAFETY: each node in `head` is an unlinked live page header.
-    let next = unsafe { (*head).next };
+    let next = unsafe { read_hdr(head) }.next;
     // SAFETY: every block of `head` was returned before unlinking.
     unsafe { page_free(head) };
     head = next;
@@ -348,7 +387,7 @@ unsafe fn arena_take_one(class: usize) -> *mut u8 {
 #[inline(never)]
 unsafe fn arena_give(class: usize, block: *mut u8) {
   let free_li = with_arena(class, |arena| {
-    let mut free_li: *mut PageHdr = ptr::null_mut();
+    let mut free_li: *mut u8 = ptr::null_mut();
     // SAFETY: the lock grants exclusive access and the block is free.
     unsafe { arena.give_collect(class, block, &mut free_li) };
     free_li
@@ -373,7 +412,7 @@ unsafe fn arena_give_batch(class: usize, mut head: *mut u8) {
     return;
   }
   let free_li = with_arena(class, |arena| {
-    let mut free_li: *mut PageHdr = ptr::null_mut();
+    let mut free_li: *mut u8 = ptr::null_mut();
     while !head.is_null() {
       // SAFETY: a cached block stores its successor in its first word.
       let next = unsafe { next_of(head) };
@@ -604,6 +643,37 @@ impl TaskSlab {
   }
 }
 
-#[cfg(test)]
-#[path = "../tests/unit/slab.rs"]
-mod test;
+#[doc(hidden)]
+pub mod __test_slab {
+  use core::ptr::NonNull;
+
+  use super::{BLOCK_ALIGN, CLASS_CNT, CLASS_SIZE_LI, TaskSlab, block_cnt};
+
+  pub const __BLOCK_ALIGN: usize = BLOCK_ALIGN;
+  pub const __CLASS_CNT: usize = CLASS_CNT;
+  pub const __CLASS_SIZE_LI: [usize; CLASS_CNT] = CLASS_SIZE_LI;
+
+  pub fn block_cnt_of(class: usize) -> usize {
+    block_cnt(class)
+  }
+
+  pub fn class_of(size: usize, align: usize) -> Option<usize> {
+    TaskSlab::class_of(size, align)
+  }
+
+  pub fn alloc(class: usize) -> NonNull<u8> {
+    TaskSlab::alloc(class)
+  }
+
+  pub fn free(class: usize, block: NonNull<u8>) {
+    TaskSlab::free(class, block);
+  }
+
+  pub fn has_cached() -> bool {
+    TaskSlab::has_cached()
+  }
+
+  pub fn reclaim_idle() {
+    TaskSlab::reclaim_idle();
+  }
+}

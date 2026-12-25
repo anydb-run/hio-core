@@ -2,6 +2,7 @@
 
 use core::{
   future::{Future, poll_fn},
+  hint::unreachable_unchecked,
   pin::{Pin, pin},
   task::{Context, Poll},
 };
@@ -31,25 +32,27 @@ where
   Fu: Future,
   TF: Future<Output = ()>,
 {
+  enum RaceOutcome<T> {
+    Done(T),
+    Timeout,
+  }
+
   let mut fut = pin!(fut);
   let mut timer = pin!(timer);
-  // Both handlers are taken at most once. Polling this race again after it
-  // returned `Ready` is a contract violation and panics, either in the inner
-  // future or in the `take` below.
-  let mut on_done = Some(on_done);
-  let mut on_timeout = Some(on_timeout);
-  poll_fn(move |cx| {
+  let outcome = poll_fn(|cx| {
     if let Poll::Ready(out) = fut.as_mut().poll(cx) {
-      return Poll::Ready(on_done.take().expect("race polled after completion")(out));
+      return Poll::Ready(RaceOutcome::Done(out));
     }
     if timer.as_mut().poll(cx).is_ready() {
-      return Poll::Ready(on_timeout.take().expect("timer polled after completion")(
-        fut.as_mut(),
-      ));
+      return Poll::Ready(RaceOutcome::Timeout);
     }
     Poll::Pending
   })
-  .await
+  .await;
+  match outcome {
+    RaceOutcome::Done(out) => on_done(out),
+    RaceOutcome::Timeout => on_timeout(fut.as_mut()),
+  }
 }
 
 /// Races a stack-pinned `SendFut` against `timer`, recovering original payload on timeout.
@@ -66,10 +69,12 @@ where
     timer,
     |res| res.map_err(|SendErr(v)| SendTimeoutErr::Closed(v)),
     |mut send_pin| {
-      let item = send_pin
-        .as_mut()
-        .take_unsent()
-        .expect("timed out send must retain payload");
+      let Some(item) = send_pin.as_mut().take_unsent() else {
+        debug_assert!(false, "timed out send must retain payload");
+        // SAFETY: `race_timer` takes the timeout branch only when `send_fut`
+        // has not returned `Poll::Ready`, so `SendFut` still owns `item`.
+        unsafe { unreachable_unchecked() }
+      };
       Err(SendTimeoutErr::Timeout(item))
     },
   )
@@ -159,13 +164,15 @@ impl<'a, F: Flavor> AsyncSink<'a, F> {
   ) -> SendPoll<F::Item> {
     // SAFETY: `SendFut` lives in place inside pinned `Self` until ready.
     let this = unsafe { self.get_unchecked_mut() };
-    if this.fut.is_none() {
-      let Some(val) = item else {
-        return Poll::Ready(Err(SinkErr::Idle));
-      };
-      this.fut = Some(SendFut::new(this.shared, val));
-    }
-    let fut = this.fut.as_mut().expect("SendFut installed");
+    let fut = match this.fut.as_mut() {
+      Some(fut) => fut,
+      None => {
+        let Some(val) = item else {
+          return Poll::Ready(Err(SinkErr::Idle));
+        };
+        this.fut.insert(SendFut::new(this.shared, val))
+      }
+    };
     // SAFETY: `self` is pinned so `fut` stays pinned until cleared.
     let res = unsafe { Pin::new_unchecked(fut) }.poll(cx);
     if let Poll::Ready(out) = res {

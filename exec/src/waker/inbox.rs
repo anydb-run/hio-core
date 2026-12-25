@@ -629,6 +629,116 @@ impl Drop for WakeDrainQueue {
   }
 }
 
-#[cfg(test)]
-#[path = "../../tests/unit/waker.rs"]
-mod test;
+#[doc(hidden)]
+pub mod __test_waker {
+  use core::{ptr, sync::atomic::Ordering};
+
+  use hio_queue::RawQueue;
+
+  use super::{
+    CLOSED_BIT, GEN_SHIFT, InboxPool, SENDER_MASK, SENDER_UNIT, WakeHook, WakeHookSlot, WakeInbox,
+    inbox_acquire, inbox_recycle,
+  };
+
+  pub struct TestInboxPool(InboxPool);
+
+  impl Default for TestInboxPool {
+    fn default() -> Self {
+      Self::new()
+    }
+  }
+
+  impl TestInboxPool {
+    pub const fn new() -> Self {
+      Self(InboxPool::new())
+    }
+
+    pub fn free_len(&self) -> usize {
+      self.0.free_li.lock().len()
+    }
+  }
+
+  pub struct TestWakeHook(WakeHook);
+
+  impl TestWakeHook {
+    pub fn new<W: hio_trait::RemoteWake>(wake: W) -> Self {
+      Self(WakeHook::new(wake))
+    }
+
+    pub fn wake(&self) {
+      self.0.wake();
+    }
+  }
+
+  pub struct TestWakeHookSlot(WakeHookSlot);
+
+  impl TestWakeHookSlot {
+    pub fn new(hook: TestWakeHook) -> Self {
+      Self(WakeHookSlot::new(hook.0))
+    }
+
+    pub fn wake(&self) {
+      self.0.wake();
+    }
+
+    pub fn close(&self) -> bool {
+      self.0.close().is_none()
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  pub struct TestWakeInbox(&'static WakeInbox);
+
+  impl TestWakeInbox {
+    pub fn ptr_eq(a: Self, b: Self) -> bool {
+      ptr::eq(a.0, b.0)
+    }
+  }
+
+  pub fn acquire(pool: &TestInboxPool) -> (TestWakeInbox, u32) {
+    let (inbox, epoch) = inbox_acquire(&pool.0);
+    (TestWakeInbox(inbox), epoch)
+  }
+
+  pub fn recycle(pool: &TestInboxPool, inbox: TestWakeInbox) {
+    inbox_recycle(&pool.0, inbox.0);
+  }
+
+  pub fn gen_of(inbox: TestWakeInbox) -> u32 {
+    (inbox.0.state.load(Ordering::Acquire) >> GEN_SHIFT) as u32
+  }
+
+  pub fn mark_closed(inbox: TestWakeInbox) {
+    inbox.0.state.fetch_or(CLOSED_BIT, Ordering::SeqCst);
+  }
+
+  pub fn sender_count(inbox: TestWakeInbox) -> u64 {
+    inbox.0.state.load(Ordering::Acquire) & SENDER_MASK
+  }
+
+  pub fn add_sender(inbox: TestWakeInbox) -> u64 {
+    inbox.0.state.fetch_add(SENDER_UNIT, Ordering::Acquire)
+  }
+
+  pub fn sub_sender(inbox: TestWakeInbox) {
+    inbox.0.state.fetch_sub(SENDER_UNIT, Ordering::Release);
+  }
+
+  pub const __CLOSED_BIT: u64 = CLOSED_BIT;
+
+  pub fn send_ticket(
+    inbox: TestWakeInbox,
+    epoch: u32,
+    ticket: hio_trait::DropTicket,
+  ) -> Result<(), hio_trait::DropTicket> {
+    inbox.0.send_ticket(epoch, ticket)
+  }
+
+  /// # Safety
+  ///
+  /// The caller must be the single consumer of `inbox`.
+  pub unsafe fn pop_ticket(inbox: TestWakeInbox) -> Option<hio_trait::DropTicket> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { inbox.0.ticket_queue.try_pop() }
+  }
+}

@@ -44,9 +44,7 @@ impl RawSelectQueue for NullQueue {
   }
 
   #[inline]
-  unsafe fn read_token(&self, _token: Self::Token) -> Self::Item {
-    unreachable!("NullQueue never produces a selection token")
-  }
+  unsafe fn read_token(&self, _token: Self::Token) -> Self::Item {}
 }
 
 // A null queue discards every payload, so any number of producers or

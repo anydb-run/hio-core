@@ -34,9 +34,9 @@ use crate::{
 };
 
 /// Shared magic tagging `ShmRingHdr` (`"HIOSHMRG"` little-endian).
-const RING_MAGIC: u64 = 0x4752_4D48_534F_4951;
+pub const RING_MAGIC: u64 = 0x4752_4D48_534F_4951;
 /// Header wire format version.
-const RING_VERSION: u32 = 1;
+pub const RING_VERSION: u32 = 1;
 /// Ring flavor tag for `ShmSpscRing`.
 const KIND_SPSC: u32 = 1;
 /// Ring flavor tag for `ShmMpscRing`.
@@ -46,14 +46,14 @@ const HDR_END: usize =
   size_of::<ShmRingHdr>() + size_of::<ShmProducerLine>() + size_of::<ShmConsumerLine>();
 
 /// Byte offset of the producer cursor line from the ring base.
-const PROD_LINE_OFF: usize = size_of::<ShmRingHdr>();
+pub const PROD_LINE_OFF: usize = size_of::<ShmRingHdr>();
 
 /// Byte offset of the consumer cursor line from the ring base.
-const CONS_LINE_OFF: usize = PROD_LINE_OFF + size_of::<ShmProducerLine>();
+pub const CONS_LINE_OFF: usize = PROD_LINE_OFF + size_of::<ShmProducerLine>();
 
 /// Cache-line isolated shared ring header located at offset 0.
 #[repr(C, align(128))]
-struct ShmRingHdr {
+pub struct ShmRingHdr {
   /// Fixed magic constant identifying an initialized shared ring.
   pub magic: u64,
   /// Format version (`RING_VERSION`).
@@ -254,10 +254,6 @@ pub struct ShmMpscRing<'a, T: Copy> {
   shift: u32,
   _marker: PhantomData<(&'a (), T)>,
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/shm_ring_hdr.rs"]
-mod tests;
 
 /// Computes the stable fingerprint of `(kind, elem_size, elem_align, cap, buf_cap)`.
 fn compute_layout_hash(kind: u32, elem_size: u32, elem_align: u32, cap: u32, buf_cap: u32) -> u64 {

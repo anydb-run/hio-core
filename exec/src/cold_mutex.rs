@@ -27,7 +27,7 @@ mod imp {
     sync::atomic::{AtomicBool, Ordering},
   };
   #[cfg(feature = "std")]
-  use std::sync::{Mutex, MutexGuard};
+  use std::sync::{Mutex, MutexGuard, PoisonError};
 
   /// Lock protecting one cold value that may be reached from any thread.
   #[cfg(feature = "std")]
@@ -50,10 +50,10 @@ mod imp {
       }
     }
 
-    /// Acquires the lock, panicking immediately if a previous holder panicked.
+    /// Acquires the lock, recovering the inner value if a previous holder panicked.
     #[inline]
     pub(crate) fn lock(&self) -> ColdMutexGuard<'_, T> {
-      self.inner.lock().expect("cold mutex poisoned")
+      self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
   }
 

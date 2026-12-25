@@ -153,7 +153,7 @@ impl<'a> Select<'a> {
     let active = SLOT_ACTIVE | if sc { SLOT_SC } else { 0 };
     let vtable = vtable_of::<R>();
     let entry = SelSlot {
-      rx_ptr: ptr.with_addr(NonZero::new(ptr.addr().get() | active).expect("tagged address")),
+      rx_ptr: ptr.with_addr(NonZero::new(ptr.addr().get() | active).unwrap_or(ptr.addr())),
       rx_addr: rx.select_addr(),
       vtable,
       _life: PhantomData,
@@ -213,6 +213,13 @@ impl<'a> Select<'a> {
   /// flush that its fence-free producer probe requires.
   pub(super) fn sc_all(&self) -> bool {
     self.sc_cnt == self.live_cnt
+  }
+
+  /// Test-only forwarder for `sc_all`.
+  #[doc(hidden)]
+  #[inline]
+  pub fn __sc_all(&self) -> bool {
+    self.sc_all()
   }
 
   /// Detaches and removes the channel at `slot_idx`; returns `false` if already inactive.

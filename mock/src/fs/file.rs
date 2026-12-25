@@ -416,7 +416,3 @@ impl MockFs {
     Ok(())
   }
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/file_growth.rs"]
-mod tests;

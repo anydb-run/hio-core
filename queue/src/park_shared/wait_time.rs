@@ -7,10 +7,10 @@ use core::time::Duration;
 use std::time::Instant;
 
 /// Sentinel the OS reads as "wait forever".
-pub(super) const INFINITE_MS: u32 = u32::MAX;
+pub const INFINITE_MS: u32 = u32::MAX;
 /// Largest finite span honored per deadline; absurd durations saturate here
 /// instead of collapsing into an infinite wait.
-const MAX_WAIT: Duration = Duration::from_secs(INFINITE_MS as u64);
+pub const MAX_WAIT: Duration = Duration::from_secs(INFINITE_MS as u64);
 /// Largest finite millisecond value passed to a system call.
 const MAX_FINITE_MS: u32 = INFINITE_MS - 1;
 const NANOS_PER_MS: u128 = 1_000_000;
@@ -20,7 +20,7 @@ const NANOS_PER_MS: u128 = 1_000_000;
 /// A finite `Duration` that the platform `Instant` cannot hold is clamped to
 /// the largest representable span instead of degrading to `None`, which the
 /// wait loops would read as "wait forever".
-pub(super) fn deadline_of(timeout: Option<Duration>) -> Option<Instant> {
+pub fn deadline_of(timeout: Option<Duration>) -> Option<Instant> {
   timeout.map(|dur| Instant::now() + dur.min(MAX_WAIT))
 }
 
@@ -29,7 +29,7 @@ pub(super) fn deadline_of(timeout: Option<Duration>) -> Option<Instant> {
 /// Rounding up keeps a sub-millisecond remainder parked for one tick, and the
 /// saturation at `MAX_FINITE_MS` ensures a finite wait never reaches the
 /// infinite sentinel no matter how far away the deadline is.
-pub(super) fn remaining_ms(deadline: Option<Instant>, now: Instant) -> Option<u32> {
+pub fn remaining_ms(deadline: Option<Instant>, now: Instant) -> Option<u32> {
   deadline.map(|dl| {
     let left = dl.saturating_duration_since(now);
     if left.is_zero() {
@@ -41,7 +41,3 @@ pub(super) fn remaining_ms(deadline: Option<Instant>, now: Instant) -> Option<u3
       .clamp(1, u128::from(MAX_FINITE_MS)) as u32
   })
 }
-
-#[cfg(test)]
-#[path = "../../tests/unit/wait_time.rs"]
-mod tests;

@@ -58,6 +58,13 @@ impl SelHandle {
     Self { state, slot_idx }
   }
 
+  /// Test helper forwarding to [`Self::new`].
+  #[doc(hidden)]
+  #[inline]
+  pub fn __new(state: Arc<SelState>, slot_idx: usize) -> Self {
+    Self::new(state, slot_idx)
+  }
+
   /// Binds `slot_idx` without allocating bitmap storage yet.
   ///
   /// `Select::add` uses this so a rejected binding never raises `word_cnt` or

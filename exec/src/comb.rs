@@ -44,18 +44,16 @@ pub async fn join<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
     {
       b_out = Some(out);
     }
-    if a_out.is_some() && b_out.is_some() {
-      Poll::Ready(())
+    if a_out.is_some()
+      && b_out.is_some()
+      && let (Some(av), Some(bv)) = (a_out.take(), b_out.take())
+    {
+      Poll::Ready((av, bv))
     } else {
       Poll::Pending
     }
   })
-  .await;
-  // Both slots were filled before `poll_fn` reported completion.
-  (
-    a_out.expect("join filled both slots"),
-    b_out.expect("join filled both slots"),
-  )
+  .await
 }
 
 /// Awaits two fallible futures concurrently, returning the first error at once.
@@ -88,18 +86,16 @@ where
         Poll::Pending => {}
       }
     }
-    if a_out.is_some() && b_out.is_some() {
-      Poll::Ready(Ok(()))
+    if a_out.is_some()
+      && b_out.is_some()
+      && let (Some(av), Some(bv)) = (a_out.take(), b_out.take())
+    {
+      Poll::Ready(Ok((av, bv)))
     } else {
       Poll::Pending
     }
   })
-  .await?;
-  // Both slots were filled before `poll_fn` reported success.
-  Ok((
-    a_out.expect("try_join filled both slots"),
-    b_out.expect("try_join filled both slots"),
-  ))
+  .await
 }
 
 /// Races two futures on one task and yields the first output.

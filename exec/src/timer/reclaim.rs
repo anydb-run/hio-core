@@ -282,7 +282,7 @@ impl WakeHookList {
 }
 
 /// Hooks that run on the 1 Hz reclaim tick of one core.
-pub(crate) struct ReclaimHookList {
+pub struct ReclaimHookList {
   /// Context that owns every handle this list hands out.
   ctx_id: u32,
   /// Shared snapshot hook table.
@@ -299,7 +299,7 @@ pub(crate) struct ReclaimHookList {
 impl ReclaimHookList {
   /// Creates the list of `ctx_id` whose first tick is due one interval after `origin_ns`.
   #[inline]
-  pub(crate) fn new(origin_ns: u64, ctx_id: u32) -> Self {
+  pub fn new(origin_ns: u64, ctx_id: u32) -> Self {
     Self {
       ctx_id,
       tbl: CoreHookTbl::new(),
@@ -328,7 +328,7 @@ impl ReclaimHookList {
   }
 
   /// Registers `hook` and returns its handle.
-  pub(crate) fn register(&self, hook: Rc<dyn ReclaimHook>, now_ns: u64) -> ReclaimId {
+  pub fn register(&self, hook: Rc<dyn ReclaimHook>, now_ns: u64) -> ReclaimId {
     if self.tbl.is_empty() {
       self.last_reclaim_ns.set(now_ns);
     }
@@ -353,7 +353,7 @@ impl ReclaimHookList {
 
   /// Whether no reclaim hooks are registered.
   #[inline]
-  pub(crate) fn is_empty(&self) -> bool {
+  pub fn is_empty(&self) -> bool {
     self.tbl.is_empty()
   }
 
@@ -387,7 +387,7 @@ impl ReclaimHookList {
 
   /// Nanosecond deadline of the next reclaim tick, or `None` when no
   /// registered hook is still alive or the interval overflows the clock.
-  pub(crate) fn next_reclaim_ns(&self) -> Option<u64> {
+  pub fn next_reclaim_ns(&self) -> Option<u64> {
     if !self.has_active() {
       return None;
     }
@@ -398,7 +398,7 @@ impl ReclaimHookList {
   ///
   /// A clock at `u64::MAX` has no next interval, so an overflow reports no due
   /// tick instead of firing the hooks on every turn.
-  pub(crate) fn run_due(&self, now_ns: u64) -> usize {
+  pub fn run_due(&self, now_ns: u64) -> usize {
     let Some(due) = self.last_reclaim_ns.get().checked_add(RECLAIM_INTERVAL_NS) else {
       return 0;
     };
@@ -412,7 +412,7 @@ impl ReclaimHookList {
   }
 
   /// Removes every hook, releasing them after the borrow ended.
-  pub(crate) fn clear(&self) {
+  pub fn clear(&self) {
     self.tbl.clear();
     self.has_active_cache.set(false);
   }
@@ -472,6 +472,7 @@ impl<T: ReclaimHook + ?Sized> ReclaimHook for WeakReclaim<T> {
   }
 }
 
-#[cfg(test)]
-#[path = "../../tests/unit/reclaim.rs"]
-mod test;
+#[doc(hidden)]
+pub mod __test_reclaim {
+  pub use super::ReclaimHookList;
+}

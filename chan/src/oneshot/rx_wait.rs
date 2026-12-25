@@ -27,9 +27,7 @@ impl<T: Send> OneshotRx<T> {
     // poll after completion reports the terminal state instead of waiting.
     let inner = match &self.state {
       RxState::Open(inner) => *inner,
-      RxState::Taken => return Poll::Ready(Err(RecvErr)),
-      // `try_recv` maps a closed receiver to `TryRecvErr::Closed`, handled by the caller.
-      RxState::Closed => unreachable!("a closed receiver exits through TryRecvErr::Closed"),
+      RxState::Taken | RxState::Closed => return Poll::Ready(Err(RecvErr)),
     };
     // SAFETY: `self.state` keeps the shared oneshot kernel alive until `retire_closed` or `take_published`.
     let kernel = unsafe { inner.as_ref() };

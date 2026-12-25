@@ -41,8 +41,6 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 extern crate alloc;
-#[cfg(test)]
-extern crate std;
 
 #[cfg(feature = "std")]
 mod blocking;
@@ -75,25 +73,36 @@ pub use blocking::{
 pub use comb::{Either, join, select, try_join};
 pub use error::ExecError;
 #[cfg(feature = "std")]
+#[doc(hidden)]
+pub use exec::__test_exec;
+#[cfg(feature = "std")]
 pub use exec::SystemClock;
 pub use exec::{Executor, MAX_BUSY_POLL_US, PollBudget, set_backoff_from_profile};
 pub use fast_wake::{
   CORE_NOTIFIED, CORE_PENDING, CORE_RUNNING, CORE_SLEEPING, CoreState, GatedWake, TaskWakeRef,
 };
 pub use join::{ExecResult, JoinHandle, JoinResultExt};
+#[doc(hidden)]
+pub use queue::__test_queue;
 pub use queue::{
   COOP_BUDGET, CoreContext, CoreGuard, DriveStat, YieldNow, group_share, sched_group,
   set_group_share, spawn_local, spawn_local_in, try_group_share, try_set_group_share,
   try_spawn_local, try_spawn_local_in, yield_now,
 };
+#[doc(hidden)]
+pub use sched::__test_group;
 pub use sched::{
   DEFAULT_PREEMPT_SLICE_NS, DEFAULT_SHARE, MAX_SCHED_GROUP, MaybeYield, SchedGroup, maybe_yield,
   need_preempt, preempt_slice_ns, set_preempt_slice_ns,
 };
+#[doc(hidden)]
+pub use slab::__test_slab;
 #[cfg(feature = "std")]
 pub use stack::worker_stack_byte;
 pub use step::StepOutcome;
 pub use task::{RawTask, TaskHdr, TaskSched, current_owner_id};
+#[doc(hidden)]
+pub use timer::{__test_reclaim, WHEEL_SPAN};
 pub use timer::{
   Deadline, Elapsed, Interval, NS_PER_TICK, NS_PER_TICK_NZ, RECLAIM_INTERVAL_NS, ReclaimId,
   ReclaimSlot, Sleep, Timeout, TimerNode, TimerSlot, TimerStat, TimerWheel, WakeHookId,
@@ -106,8 +115,12 @@ pub use timer::{
   set_wall_clock_us, try_set_wall_clock_us, try_wall_clock_ms, try_wall_clock_us, wall_clock_ms,
   wall_clock_us,
 };
+#[doc(hidden)]
+pub use tls::__test_tls;
 #[cfg(not(feature = "std"))]
-pub use tls::{BareCoreTlsSlot, register_bare_tls_hook};
-pub use tls::{current_core_id, set_current_core_id};
+pub use tls::register_bare_tls_hook;
+pub use tls::{BareCoreTlsSlot, current_core_id, set_current_core_id};
 pub use ui_wake::UiWakeBridge;
+#[doc(hidden)]
+pub use waker::__test_waker;
 pub use waker::{WakeDrainQueue, WakeReturn};

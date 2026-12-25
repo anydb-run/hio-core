@@ -17,6 +17,7 @@ use libc as _;
 mod awake;
 pub mod backoff;
 pub mod barrier;
+mod cross;
 #[cfg(feature = "shm")]
 mod error;
 mod heap;
@@ -86,7 +87,7 @@ pub(crate) fn fnv1a64(byte_li: impl IntoIterator<Item = u8>) -> u64 {
 /// Casts an aligned mutable byte pointer to `*mut T` after checking alignment.
 #[cfg(feature = "shm")]
 #[inline]
-pub(crate) fn cast_aligned_mut<T>(ptr: *mut u8) -> *mut T {
+pub fn cast_aligned_mut<T>(ptr: *mut u8) -> *mut T {
   debug_assert!(ptr.addr().is_multiple_of(align_of::<T>()));
   ptr.cast::<T>()
 }
@@ -94,7 +95,7 @@ pub(crate) fn cast_aligned_mut<T>(ptr: *mut u8) -> *mut T {
 /// Casts an aligned constant byte pointer to `*const T` after checking alignment.
 #[cfg(feature = "shm")]
 #[inline]
-pub(crate) fn cast_aligned_const<T>(ptr: *const u8) -> *const T {
+pub fn cast_aligned_const<T>(ptr: *const u8) -> *const T {
   debug_assert!(ptr.addr().is_multiple_of(align_of::<T>()));
   ptr.cast::<T>()
 }
@@ -123,6 +124,7 @@ pub(crate) fn elem_size_align<T>() -> Result<(u32, u32), error::ShmError> {
 // The flat root names re-exported below are the primary API of this crate.
 pub use awake::{AwakeFlag, WakeGate};
 pub use backoff::{Backoff, BackoffCfg};
+pub use cross::{AtomicRefWord, IdSeq, SharedMpscSeg};
 #[cfg(feature = "shm")]
 pub use error::ShmError;
 pub use mpmc_ring::MpmcRing;
@@ -151,3 +153,59 @@ pub use shm_slab::{
 };
 pub use sleep_gate::{STATE_ARMED, STATE_IDLE, STATE_PENDING, STATE_SIGNALED, SleepGate};
 pub use spsc_ring::{LazySpscRing, SpscRing};
+
+#[cfg(all(feature = "std", feature = "shm"))]
+#[doc(hidden)]
+pub mod __test_shm {
+  pub use crate::{
+    cast_aligned_const, cast_aligned_mut,
+    shm_ring::{CONS_LINE_OFF, PROD_LINE_OFF, RING_MAGIC, RING_VERSION, ShmRingHdr},
+  };
+}
+
+#[cfg(all(
+  feature = "std",
+  any(
+    miri,
+    target_os = "macos",
+    not(any(target_os = "linux", target_os = "windows"))
+  )
+))]
+#[doc(hidden)]
+pub mod __test_fallback {
+  use core::{ptr, sync::atomic::AtomicU32, time::Duration};
+
+  use hio_trait::{IoResult, WaitOutcome};
+
+  use crate::park_shared::fallback_impl;
+
+  pub fn bucket_id(atom: &AtomicU32) -> usize {
+    ptr::from_ref(fallback_impl::bucket_of(atom)).addr()
+  }
+
+  pub fn waiter_cnt(atom: &AtomicU32) -> usize {
+    fallback_impl::bucket_of(atom).waiter_cnt()
+  }
+
+  pub fn wait_u32(
+    atom: &AtomicU32,
+    expected: u32,
+    timeout: Option<Duration>,
+  ) -> IoResult<WaitOutcome> {
+    fallback_impl::wait_u32(atom, expected, timeout)
+  }
+
+  pub fn wake_one(atom: &AtomicU32) -> IoResult<()> {
+    fallback_impl::wake_one(atom)
+  }
+
+  pub fn wake_all(atom: &AtomicU32) -> IoResult<()> {
+    fallback_impl::wake_all(atom)
+  }
+}
+
+#[cfg(all(feature = "std", target_os = "windows"))]
+#[doc(hidden)]
+pub mod __test_wait_time {
+  pub use crate::park_shared::wait_time::{INFINITE_MS, MAX_WAIT, deadline_of, remaining_ms};
+}

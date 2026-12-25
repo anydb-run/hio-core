@@ -1,15 +1,12 @@
 //! Boundary cases for the finite-wait millisecond conversion.
-//!
-//! The Windows backend passes the result straight to `WaitOnAddress` and
-//! `WaitForSingleObject`, where `u32::MAX` means "wait forever". These cases
-//! pin that only an unbounded deadline can produce that sentinel.
+
+#![cfg(all(feature = "std", target_os = "windows"))]
 
 use core::time::Duration;
 use std::time::Instant;
 
-use super::{INFINITE_MS, MAX_WAIT, deadline_of, remaining_ms};
+use hio_queue::__test_wait_time::{INFINITE_MS, MAX_WAIT, deadline_of, remaining_ms};
 
-/// `ms` milliseconds from `now`, as an absolute deadline.
 fn deadline_in(now: Instant, ms: u64) -> Option<Instant> {
   Some(now + Duration::from_millis(ms))
 }

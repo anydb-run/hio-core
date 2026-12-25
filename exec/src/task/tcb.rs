@@ -62,14 +62,10 @@ pub(super) const LOCAL_REF_MAX: u32 = (1 << 30) - 1;
 /// hot task code never sees an `Atomic*` name and the single allowed exception
 /// stays visible next to the operation it enables.
 pub(super) mod cold_remote {
-  use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+  use hio_queue::{AtomicRefWord, IdSeq};
 
   /// Source of the next owner identifier, advanced once per observed OS thread.
-  #[expect(
-    clippy::disallowed_types,
-    reason = "one cold counter shared by every OS thread"
-  )]
-  static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+  static NEXT_OWNER_ID: IdSeq = IdSeq::new(1);
 
   /// Allocates the owner identifier of a newly observed OS thread.
   ///
@@ -78,7 +74,7 @@ pub(super) mod cold_remote {
   #[cold]
   #[inline(never)]
   pub(crate) fn alloc_owner_id() -> u64 {
-    NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed)
+    NEXT_OWNER_ID.next_relaxed()
   }
 
   /// Remote reference counter of one task.
@@ -86,42 +82,32 @@ pub(super) mod cold_remote {
   /// The newtype keeps the single cross-core counter out of every hot signature
   /// while preserving the header layout of a plain `u32`.
   #[repr(transparent)]
-  pub(crate) struct RemoteWord(
-    #[expect(
-      clippy::disallowed_types,
-      reason = "the only counter that crosses a core boundary"
-    )]
-    AtomicU32,
-  );
+  pub(crate) struct RemoteWord(AtomicRefWord);
 
   impl RemoteWord {
     /// Builds a counter holding `val`.
-    #[expect(
-      clippy::disallowed_types,
-      reason = "the only counter that crosses a core boundary"
-    )]
     pub(crate) const fn new(val: u32) -> Self {
-      Self(AtomicU32::new(val))
+      Self(AtomicRefWord::new(val))
     }
 
     /// Acquire-loads the whole counter word.
     pub(crate) fn load_acquire(&self) -> u32 {
-      self.0.load(Ordering::Acquire)
+      self.0.load_acquire()
     }
 
     /// Adds one reference without ordering constraints.
     pub(crate) fn inc_relaxed(&self) -> u32 {
-      self.0.fetch_add(1, Ordering::Relaxed)
+      self.0.inc_relaxed()
     }
 
     /// Removes one reference, publishing it before the release.
     pub(crate) fn dec_acqrel(&self) -> u32 {
-      self.0.fetch_sub(1, Ordering::AcqRel)
+      self.0.dec_acqrel()
     }
 
     /// Sets `flag` and publishes it before the release.
     pub(crate) fn flag_acqrel(&self, flag: u32) -> u32 {
-      self.0.fetch_or(flag, Ordering::AcqRel)
+      self.0.or_acqrel(flag)
     }
   }
 }
@@ -213,6 +199,7 @@ pub struct TaskHdr {
 
 assert_size!(TaskHdr, 56);
 assert_align!(TaskHdr, 8);
+const _: () = assert!(offset_of!(TaskHdr, ctx_id) == 52);
 
 // SAFETY: `active_node` is a `LinkNode` field fixed at the offset reported by
 // `offset_of!` for the whole life of the value, and a boxed task never moves.

@@ -1,4 +1,4 @@
-//! Same-core wake-locality tests for `Select`, included from `src/select.rs`.
+//! Same-core wake-locality and bitmap tests for `Select`.
 
 use std::{
   pin::pin,
@@ -10,8 +10,8 @@ use std::{
   thread,
 };
 
-use super::{Select, SelectMode};
-use crate::{
+use hio_chan::{
+  Select, SelectMode,
   error::SelectError,
   mpmc, mpsc,
   sel_state::{SLOT_CAP, SelState},
@@ -32,10 +32,6 @@ impl Wake for CountWaker {
 
 /// A selector wake reports the thread that armed the wait, not the thread
 /// that happens to run the producer.
-///
-/// The selector records its arm thread, so a producer task that wakes its own
-/// selector on the same thread flips the channel hint on. A cross-thread wake
-/// still reports `false`, which keeps the conservative cross-core budget.
 #[test]
 fn select_wake_reports_same_core() {
   let (tx, rx) = mpsc::bounded_block::<u64>(4);
@@ -62,8 +58,6 @@ fn select_wake_reports_same_core() {
       parked,
       "the selector must reach a parked arm without a pending self-wake"
     );
-    // Same thread: the producer task would run here, so a same-thread wake
-    // is the honest classification of this wake.
     tx.try_send(7).expect("send");
     match fut.as_mut().poll(&mut cx) {
       Poll::Ready(Ok(tok)) => {
@@ -74,13 +68,12 @@ fn select_wake_reports_same_core() {
     }
   }
   assert!(
-    rx.shared.is_same_core(),
+    rx.__is_same_core(),
     "a same-thread select wake must report a same-thread handoff"
   );
 }
 
-/// Control: the hint exists and a same-thread peer can set it, it is just
-/// never reached through a selector.
+/// Control: the hint exists and a same-thread peer can set it.
 #[test]
 fn plain_same_thread_park_wake_sets_the_hint() {
   let (tx, rx) = mpsc::bounded_block::<u64>(1);
@@ -97,7 +90,7 @@ fn plain_same_thread_park_wake_sets_the_hint() {
     }
   }
   assert!(
-    arx.shared.is_same_core(),
+    arx.__is_same_core(),
     "a same-thread async wake must flip the hint on"
   );
 }
@@ -126,8 +119,6 @@ fn select_wake_from_other_thread_reports_non_local() {
       }
     }
     assert!(parked, "the selector must park before the producer runs");
-    // A scoped spawn joins before returning without naming the banned
-    // free-function `std::thread::spawn`.
     thread::scope(|scope| {
       scope.spawn(|| tx.try_send(7).expect("send"));
     });
@@ -140,7 +131,7 @@ fn select_wake_from_other_thread_reports_non_local() {
     }
   }
   assert!(
-    !rx.shared.is_same_core(),
+    !rx.__is_same_core(),
     "a cross-thread select wake must keep the cross-core hint off"
   );
 }
@@ -152,28 +143,22 @@ fn rejected_add_leaves_bitmap_untouched() {
   for _ in 0..64 {
     null_li.push(mpmc::null_block());
   }
-  // Receivers outlive the selector, which borrows them for its whole life.
   let (_tx, other_rx) = spsc::bounded_block::<u32>(4);
   let mut sel = Select::new(SelectMode::Rr);
   for (_, rx) in &null_li {
     sel.add(rx).expect("fill inline word");
   }
   assert_eq!(sel.active_cnt(), 64);
-  assert_eq!(sel.state.word_cnt(), 1);
+  assert_eq!(sel.state().word_cnt(), 1);
 
-  // A single-waiter receiver already bound elsewhere is rejected after the
-  // selector has filled its inline word, which used to allocate overflow state
-  // before the binding was refused.
   let mut other = Select::new(SelectMode::Rr);
   other.add(&other_rx).expect("bind elsewhere");
   assert_eq!(sel.add(&other_rx), Err(SelectError::AlreadySelected));
-  assert_eq!(sel.state.word_cnt(), 1);
+  assert_eq!(sel.state().word_cnt(), 1);
   assert_eq!(sel.active_cnt(), 64);
 }
 
-/// An empty selector parks on its first poll and again after draining its only
-/// item: `add` and the probe sweep must not leave stale readiness bits that
-/// fake a self-wake and force an extra armed round.
+/// An empty selector parks on its first poll and again after draining its only item.
 #[test]
 fn empty_select_parks_without_stale_bit_self_wake() {
   let mut tx_li = Vec::with_capacity(4);
@@ -191,7 +176,7 @@ fn empty_select_parks_without_stale_bit_self_wake() {
   let waker = Waker::from(Arc::clone(&wake_cnt));
   let mut cx = Context::from_waker(&waker);
   let state = Arc::clone(sel.state());
-  let sc = sel.sc_all();
+  let sc = sel.__sc_all();
 
   {
     let mut fut = pin!(sel.select_async());
@@ -220,7 +205,6 @@ fn empty_select_parks_without_stale_bit_self_wake() {
     assert_eq!(tok.recv(&rx_li[3]), 99);
   }
 
-  // The drained slot must not leave a bit behind for the next empty park.
   let mut fut = pin!(sel.select_async());
   assert!(fut.as_mut().poll(&mut cx).is_pending(), "empty again");
   assert_eq!(
@@ -254,7 +238,7 @@ fn select_add_ready_and_closed_then_empty_park_does_not_self_wake() {
   let waker = Waker::from(Arc::clone(&wake_cnt));
   let mut cx = Context::from_waker(&waker);
   let state = Arc::clone(sel.state());
-  let sc = sel.sc_all();
+  let sc = sel.__sc_all();
 
   {
     let mut fut = pin!(sel.select_async());
@@ -282,7 +266,7 @@ fn select_dual_wake_unarmed_drain_then_empty_park_does_not_self_wake() {
   let waker = Waker::from(Arc::clone(&wake_cnt));
   let mut cx = Context::from_waker(&waker);
   let state = Arc::clone(sel.state());
-  let sc = sel.sc_all();
+  let sc = sel.__sc_all();
 
   {
     let mut fut = pin!(sel.select_async());
@@ -319,6 +303,6 @@ fn select_dual_wake_unarmed_drain_then_empty_park_does_not_self_wake() {
 
 #[test]
 fn slot_cap_rejects_exactly_at_capacity() {
-  assert_eq!(SelState::check_slot(SLOT_CAP - 1), Ok(()));
-  assert_eq!(SelState::check_slot(SLOT_CAP), Err(SelectError::Full));
+  assert_eq!(SelState::__check_slot(SLOT_CAP - 1), Ok(()));
+  assert_eq!(SelState::__check_slot(SLOT_CAP), Err(SelectError::Full));
 }

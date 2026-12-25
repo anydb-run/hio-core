@@ -5,11 +5,6 @@
 //! left pending in an inbox nothing drains again. Producers cannot outlive the
 //! stop request: `stop` consumes the container.
 
-#![expect(
-  clippy::disallowed_methods,
-  reason = "the test blocks a poller on a condition variable to observe cross-core wakeups"
-)]
-
 use core::{
   future::Future,
   pin::pin,
@@ -17,31 +12,33 @@ use core::{
 };
 use std::{
   rc::Rc,
-  sync::{Arc, Condvar, Mutex},
+  sync::{Arc, Mutex},
   task::Wake,
-  thread,
+  thread::{self, Thread},
   time::{Duration, Instant},
 };
 
+use hio_mesh::{MeshError, Sharded};
 use hio_trait::{CoreId, IoDriver, IoResult, RemoteWake};
 
-use super::{MeshError, Sharded};
+type ParkState = Arc<Mutex<(bool, Option<Thread>)>>;
 
-/// Portable wake handle that parks the driver on a condition variable.
+/// Portable wake handle that unparks the polled driver thread.
 #[derive(Clone)]
 struct ParkWake {
-  state: Arc<(Mutex<bool>, Condvar)>,
+  state: ParkState,
 }
 
 impl RemoteWake for ParkWake {
   fn wake(&self) -> IoResult<()> {
-    let mut fired = self
+    let mut guard = self
       .state
-      .0
       .lock()
       .unwrap_or_else(|poison| poison.into_inner());
-    *fired = true;
-    self.state.1.notify_all();
+    guard.0 = true;
+    if let Some(th) = guard.1.take() {
+      th.unpark();
+    }
     Ok(())
   }
 
@@ -52,13 +49,13 @@ impl RemoteWake for ParkWake {
 
 /// Blocking driver that parks until a wake or the requested timeout.
 struct ParkDriver {
-  state: Arc<(Mutex<bool>, Condvar)>,
+  state: ParkState,
 }
 
 impl ParkDriver {
   fn new() -> Self {
     Self {
-      state: Arc::new((Mutex::new(false), Condvar::new())),
+      state: Arc::new(Mutex::new((false, None))),
     }
   }
 }
@@ -77,35 +74,41 @@ impl IoDriver for ParkDriver {
   }
 
   fn submit_wait(&self, timeout: Option<Duration>) -> IoResult<usize> {
-    let mut fired = self
-      .state
-      .0
-      .lock()
-      .unwrap_or_else(|poison| poison.into_inner());
-    if !*fired {
-      fired = match timeout {
-        Some(dur) => {
-          self
-            .state
-            .1
-            .wait_timeout(fired, dur)
-            .unwrap_or_else(|poison| poison.into_inner())
-            .0
-        }
-        None => self
+    let deadline = timeout.map(|dur| Instant::now() + dur);
+    loop {
+      {
+        let mut guard = self
           .state
-          .1
-          .wait(fired)
-          .unwrap_or_else(|poison| poison.into_inner()),
-      };
+          .lock()
+          .unwrap_or_else(|poison| poison.into_inner());
+        if guard.0 {
+          guard.0 = false;
+          guard.1 = None;
+          return Ok(0);
+        }
+        guard.1 = Some(thread::current());
+      }
+      match deadline {
+        Some(dl) => {
+          let now = Instant::now();
+          if now >= dl {
+            let mut guard = self
+              .state
+              .lock()
+              .unwrap_or_else(|poison| poison.into_inner());
+            guard.1 = None;
+            return Ok(0);
+          }
+          thread::park_timeout(dl - now);
+        }
+        None => thread::park(),
+      }
     }
-    *fired = false;
-    Ok(0)
   }
 }
 
 /// Waker that unparks the thread driving the test future.
-struct ThreadWake(thread::Thread);
+struct ThreadWake(Thread);
 
 impl Wake for ThreadWake {
   fn wake(self: Arc<Self>) {
@@ -148,21 +151,13 @@ fn stop_settles_jobs_queued_before_shutdown() {
   // Queue one job before the stop request; its handle must settle even though
   // the worker never gets to run it in the normal drain.
   let early = cluster
-    .spawn_shard_call(0, async |svc: &usize| *svc * 2)
+    .__spawn_shard_call(0, async |svc: &usize| *svc * 2)
     .expect("queue before stop");
 
   // `stop` consumes the container, so this publishes the same flag it would.
-  cluster.request_stop();
+  cluster.__request_stop();
 
   let settled = block_settled(early);
-  // A job queued before the stop request has exactly two legal settlements:
-  //  * the worker drained it before observing the flag, so the handle yields
-  //    the job's real result, `*svc * 2 == SVC * 2`;
-  //  * the worker observed the flag first, so the not-yet-started job is
-  //    dropped with the executor and surfaces as `ChannelClosed`, either as the
-  //    job's own error (`Ok(Err(..))`) or as the cancelled join (`Err(..)`).
-  // Anything else, such as the old `Ok(Ok(2))` from assuming `core_idx == 1`,
-  // means either the value or the shutdown contract is wrong.
   const EXECUTED: usize = SVC * 2;
   assert!(
     matches!(

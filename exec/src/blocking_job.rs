@@ -20,16 +20,16 @@ use core::{
 use std::{
   io,
   panic::{AssertUnwindSafe, catch_unwind},
-  sync::{Mutex, MutexGuard},
+  sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use hio_queue::{OneshotRx, OneshotTx, RecvErr, oneshot};
 
 use crate::{error::ExecError, waker::WakeHook};
 
-/// Locks `mutex`, failing fast if a previous holder panicked.
+/// Locks `mutex`, recovering the inner value if a previous holder panicked.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-  mutex.lock().expect("blocking pool mutex poisoned")
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Owner-side future of one offloaded closure.

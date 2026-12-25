@@ -695,3 +695,20 @@ impl WaitReg for SingleWait {
     self.unlock_state(prev);
   }
 }
+
+impl SingleWait {
+  /// Returns the current wait-state byte.
+  #[doc(hidden)]
+  #[inline]
+  pub fn __state_byte(&self) -> u8 {
+    self.inner.state.st.load(Ordering::Acquire)
+  }
+
+  /// Wait-state constant for an empty registry.
+  #[doc(hidden)]
+  pub const __SW_EMPTY: u8 = SW_EMPTY;
+
+  /// Wait-state constant for a parked futex waiter.
+  #[doc(hidden)]
+  pub const __SW_FUTEX: u8 = SW_FUTEX;
+}

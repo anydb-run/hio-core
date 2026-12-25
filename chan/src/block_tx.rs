@@ -20,11 +20,11 @@ use crate::{
 };
 
 /// Outcome of one cap-1 yield-window probe on the send side.
-enum YieldHit {
+enum YieldHit<T> {
   /// The item was pushed during the window.
   Sent,
-  /// All receivers closed during the window.
-  Closed,
+  /// All receivers closed during the window, returning the unsent payload.
+  Closed(T),
 }
 
 /// Attempts one enqueue for the non-blocking send APIs.
@@ -142,35 +142,23 @@ fn send_slow<F: Flavor>(
         Err(v) => item = v,
       }
     }
-    // `slot` carries `item` through the probes because `try_push` consumes it
-    // and hands it back on a full queue.
-    let mut slot = Some(item);
-    let hit = yield_window(shared.cap(), || {
+    item = match yield_window(shared.cap(), item, |it| {
       if shared.is_tx_closed() {
-        return Some(YieldHit::Closed);
+        return Ok(YieldHit::Closed(it));
       }
-      let it = slot.take()?;
       // SAFETY: the channel handle owns the producer endpoint for this flavor.
       match unsafe { shared.inner.queue().try_push(it) } {
         Ok(()) => {
           shared.on_send();
-          Some(YieldHit::Sent)
+          Ok(YieldHit::Sent)
         }
-        Err(v) => {
-          slot = Some(v);
-          None
-        }
+        Err(v) => Err(v),
       }
-    });
-    if matches!(hit, Some(YieldHit::Sent)) {
-      return Ok(());
-    }
-    // The window ended unsent, so `item` is back in `slot` for the main loop
-    // and for the closed-error payload below.
-    item = slot.take().expect("item held across the yield window");
-    if let Some(YieldHit::Closed) = hit {
-      return Err(SendTimeoutErr::Closed(item));
-    }
+    }) {
+      Ok(YieldHit::Sent) => return Ok(()),
+      Ok(YieldHit::Closed(it)) => return Err(SendTimeoutErr::Closed(it)),
+      Err(it) => it,
+    };
     if let Some(dl) = deadline
       && Instant::now() >= dl
     {

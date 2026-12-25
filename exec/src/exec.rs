@@ -39,7 +39,12 @@ use self::cold_root::RootWake;
 use crate::fast_wake::GatedWake;
 
 /// Non-zero form of the default cooperative budget.
-const COOP_BUDGET_NZ: NonZeroU8 = NonZeroU8::new(COOP_BUDGET).unwrap();
+const COOP_BUDGET_NZ: NonZeroU8 = NonZeroU8::MIN.saturating_add(COOP_BUDGET - 1);
+
+const _: () = assert!(COOP_BUDGET > 0);
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub use self::cold_root::__test_exec;
 pub(crate) use self::cold_root::is_root_waker;
 #[cfg(feature = "std")]
 use crate::blocking::{BlockingCfg, BlockingHandle};

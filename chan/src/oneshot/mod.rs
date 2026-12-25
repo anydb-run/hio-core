@@ -617,9 +617,7 @@ impl<T: Send> OneshotRx<T> {
       // repeated call after completion lands on this terminal path.
       let inner = match &self.state {
         RxState::Open(inner) => *inner,
-        RxState::Taken => return Err(RecvTimeoutErr::Closed),
-        // `try_recv` maps a closed receiver to `TryRecvErr::Closed`, handled above.
-        RxState::Closed => unreachable!("a closed receiver exits through TryRecvErr::Closed"),
+        RxState::Taken | RxState::Closed => return Err(RecvTimeoutErr::Closed),
       };
       // SAFETY: `self.state` keeps the shared oneshot kernel alive until `tx_exit` releases it.
       let kernel = unsafe { inner.as_ref() };

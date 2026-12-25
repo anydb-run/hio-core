@@ -111,7 +111,7 @@ impl<A, DF, En, Init> WorkerCtx<A, DF, En, Init> {
     {
       let mut state = startup.lock();
       state.phase1_ready += 1;
-      startup.cond.notify_all();
+      StartupSync::notify_all(&mut state);
       while !state.phase1_done && !state.phase1_failed {
         state = startup.wait(state);
       }
@@ -153,7 +153,7 @@ impl<A, DF, En, Init> WorkerCtx<A, DF, En, Init> {
           // issued once `start_with_arg` returns always reaches this loop.
           let mut state = startup.lock();
           state.phase2_ready += 1;
-          startup.cond.notify_all();
+          StartupSync::notify_all(&mut state);
           while state.verdict == StartupVerdict::Pending {
             state = startup.wait(state);
           }

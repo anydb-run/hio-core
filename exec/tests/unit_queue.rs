@@ -1,6 +1,7 @@
 //! Internal behavior of the hybrid ready queue: layout, ring cursors, overflow
-//! chain and drop accounting. These tests build queues directly, which the
-//! public API intentionally does not expose.
+//! chain and drop accounting.
+
+#![cfg(feature = "std")]
 
 use std::{
   cell::{Cell, RefCell},
@@ -12,22 +13,19 @@ use std::{
   task::{Context, Poll},
 };
 
-use hio_trait::{DropReturn, DropTicket};
+use hio_exec::{
+  __test_queue::{L1_RING_CAP, LIFO_STREAK_MAX, ReadyQueue},
+  CoreContext, RawTask, TaskHdr, TaskSched, WakeDrainQueue, WakeReturn, spawn_local,
+};
+use hio_trait::{DropReturn, DropTicket, WakeSink};
 
-use super::*;
-use crate::waker::WakeReturn;
-
-/// Tasks used by the burst test; Miri needs a much smaller count.
 #[cfg(miri)]
 const BURST_TASK_CNT: usize = 1_000;
-/// Tasks used by the burst test; Miri needs a much smaller count.
 #[cfg(not(miri))]
 const BURST_TASK_CNT: usize = 100_000;
 
-/// Scheduler for tasks that never reschedule themselves.
 #[derive(Clone)]
 struct SoloSched {
-  /// Producer handle of the ticket inbox used by remote wakers.
   ret: WakeReturn,
 }
 
@@ -41,11 +39,8 @@ impl TaskSched for SoloSched {
   }
 }
 
-/// Future that re-queues itself on every poll until `stop` is set.
 struct SelfWakeFut {
-  /// Number of polls that actually requested a wake.
   cnt: Rc<Cell<usize>>,
-  /// Set by a sibling task to let this future finish.
   stop: Rc<Cell<bool>>,
 }
 
@@ -62,7 +57,6 @@ impl Future for SelfWakeFut {
   }
 }
 
-/// A self-waking task may retake the LIFO slot at most [`LIFO_STREAK_MAX`] times.
 #[test]
 fn lifo_streak_cap_three() {
   let ctx = CoreContext::new();
@@ -72,8 +66,6 @@ fn lifo_streak_cap_three() {
 
   {
     let _guard = ctx.enter();
-    // The sibling is spawned first, so the self-waking task sits in the LIFO
-    // slot and runs first.
     let seen_slot = Rc::clone(&seen);
     let stop_slot = Rc::clone(&stop);
     let poll_slot = Rc::clone(&poll_cnt);
@@ -96,11 +88,8 @@ fn lifo_streak_cap_three() {
   assert!(!ctx.has_active());
 }
 
-/// Future that asserts it is polled in its enqueue order.
 struct OrderFut {
-  /// Position of this task in the burst.
   id: usize,
-  /// Next id the queue must hand out.
   next: Rc<Cell<usize>>,
 }
 
@@ -118,9 +107,7 @@ impl Future for OrderFut {
   }
 }
 
-/// Future that never completes and counts its own drop.
 struct ProbeFut {
-  /// Number of times this future was dropped.
   probe: Rc<Cell<usize>>,
 }
 
@@ -138,20 +125,16 @@ impl Drop for ProbeFut {
   }
 }
 
-/// Releases nothing; the test only checks that a ticket arrived.
 unsafe fn ignore_ticket(_ptr: NonNull<()>) {}
 
-/// Scheduler that records one inbox ticket for every local schedule.
 #[derive(Clone)]
 struct CountSched {
-  /// Producer handle of the ticket inbox used by remote wakers.
   ret: WakeReturn,
 }
 
 impl TaskSched for CountSched {
   fn schedule_local(&self, _hdr: NonNull<TaskHdr>) {
-    // SAFETY: the callback ignores its argument, so the dangling pointer is
-    // never dereferenced; the ticket only marks that a schedule happened.
+    // SAFETY: the callback ignores its argument; the ticket only marks a schedule.
     let ticket = unsafe { DropTicket::new(NonNull::dangling(), ignore_ticket) };
     let _ = self.ret.send_ticket(ticket);
   }
@@ -161,29 +144,23 @@ impl TaskSched for CountSched {
   }
 }
 
-/// Releases one reference returned by a queue.
 fn release_task(hdr: NonNull<TaskHdr>) {
-  // SAFETY: the queue handed back exactly one reference to the caller.
+  // SAFETY: the queue handed back one reference to the caller.
   drop(unsafe { RawTask::from_raw(hdr) });
 }
 
-/// Pushes one FIFO entry whose reference the caller transfers.
 fn push_fifo(queue: &mut ReadyQueue, hdr: NonNull<TaskHdr>) {
-  // SAFETY: the caller transfers one unqueued reference and the task belongs to
-  // this thread.
+  // SAFETY: the caller transfers one unqueued reference on this thread.
   unsafe { queue.push_fifo(hdr) };
 }
 
-/// Pushes one LIFO entry whose reference the caller transfers.
 fn push_lifo(queue: &mut ReadyQueue, hdr: NonNull<TaskHdr>) {
-  // SAFETY: the caller transfers one unqueued reference and the task belongs to
-  // this thread.
+  // SAFETY: the caller transfers one unqueued reference on this thread.
   unsafe { queue.push_lifo(hdr) };
 }
 
 #[test]
 fn ready_queue_layout_and_initial_state() {
-  // 2 KB ring plus head, tail, streak, LIFO slot and overflow cursors.
   assert_eq!(size_of::<ReadyQueue>(), 2088);
 
   let queue = ReadyQueue::<L1_RING_CAP>::new();
@@ -221,7 +198,6 @@ fn burst_100k_zero_queue_alloc() {
     assert_eq!(queue.len(), BURST_TASK_CNT);
   }
 
-  // Drive the full budget; the loop must drain every entry of ring and chain.
   let mut polled = 0;
   while polled < BURST_TASK_CNT {
     let Some(hdr) = ({ ready.borrow_mut().pop() }) else {
@@ -292,8 +268,6 @@ fn ring_overflow_lifo_edge() {
   assert_eq!(queue.ring_len(), L1_RING_CAP - 1);
   assert!(queue.overflow_len() > 0);
 
-  // A push while the ring has room but the overflow chain is live must join the
-  // chain, otherwise the order across both structures would break.
   let tail_task = RawTask::new_detached(ready(()), sched.clone()).into_raw();
   push_fifo(&mut queue, tail_task);
   assert_eq!(queue.ring_len(), L1_RING_CAP - 1);
@@ -311,7 +285,6 @@ fn ring_overflow_lifo_edge() {
   assert_eq!(queue.pop_fifo(), None);
   assert!(queue.is_empty());
 
-  // A displaced LIFO entry goes to the FIFO tail.
   let fifo_li: Vec<NonNull<TaskHdr>> = (0..3)
     .map(|_| RawTask::new_detached(ready(()), sched.clone()).into_raw())
     .collect();
@@ -335,9 +308,6 @@ fn ring_overflow_lifo_edge() {
   assert_eq!(got, lifo_e);
   release_task(got);
 
-  // Reaching the streak cap must not strand the LIFO slot when the FIFO is
-  // empty; the pick restarts the streak instead of clearing it. A fresh queue
-  // starts every counter at zero.
   let mut streak_q = ReadyQueue::new();
   for _ in 0..LIFO_STREAK_MAX {
     let hdr = RawTask::new_detached(ready(()), sched.clone()).into_raw();
@@ -362,8 +332,6 @@ fn ready_queue_drop_clears_state() {
   let mut queue = ReadyQueue::new();
   let mut keep = Vec::new();
 
-  // Fill the ring, the overflow chain and the LIFO slot with tasks that keep a
-  // surviving waker alive.
   for _ in 0..L1_RING_CAP {
     let task = RawTask::new_detached(
       ProbeFut {
@@ -415,15 +383,12 @@ fn ready_queue_drop_clears_state() {
   assert_eq!(probe.get(), 0, "a surviving waker keeps its task alive");
   assert!(!sink.has_pending());
 
-  // The queue cleared `STATE_SCHEDULED` for every entry, so this wake must reach
-  // the scheduler instead of being swallowed by a stale marker.
   let (woke_hdr, woke_waker) = keep.remove(0);
   woke_waker.wake();
   assert!(
     sink.has_pending(),
     "the wake must be scheduled after the queue cleared the state"
   );
-  // The recorded schedule consumed the waker reference, so release it manually.
   release_task(woke_hdr);
   drop(keep);
   assert_eq!(probe.get(), L1_RING_CAP + 2);

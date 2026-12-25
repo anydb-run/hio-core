@@ -123,29 +123,22 @@ impl<'a, F: Flavor> SendFut<'a, F> {
     // consumer already claimed its head but has not published the advance
     // is worth a few pauses; anything longer burns the CPU that the
     // consumer needs to drain the ring.
-    let mut slot = Some(val);
-    let mut pushed = false;
+    let mut v = val;
     for _ in 0..self.shared.send_full_spin_step() {
       spin_loop();
-      let Some(item) = slot.take() else { break };
-      match try_push_one(self.shared, item) {
+      match try_push_one(self.shared, v) {
         Ok(()) => {
-          pushed = true;
-          break;
+          if self.registered {
+            // SAFETY: `self.registered` implies `self.node_init` and `self.node` stays pinned.
+            let _ = unsafe { cancel_send(self.shared, self.node.assume_init_ref()) };
+            self.registered = false;
+          }
+          self.shared.on_send();
+          return Poll::Ready(Ok(()));
         }
-        Err(returned) => slot = Some(returned),
+        Err(returned) => v = returned,
       }
     }
-    if pushed {
-      if self.registered {
-        // SAFETY: `self.registered` implies `self.node_init` and `self.node` stays pinned.
-        let _ = unsafe { cancel_send(self.shared, self.node.assume_init_ref()) };
-        self.registered = false;
-      }
-      self.shared.on_send();
-      return Poll::Ready(Ok(()));
-    }
-    let mut v = slot.expect("the item is back after a failed probe");
     let node_ref = if self.node_init {
       // SAFETY: `self.node_init` guarantees `self.node` was initialized earlier on this future.
       unsafe { self.node.assume_init_ref() }
@@ -190,6 +183,11 @@ impl<'a, F: Flavor> SendFut<'a, F> {
 impl<F: Flavor> Future for SendFut<'_, F> {
   type Output = Result<(), SendErr<F::Item>>;
 
+  /// Polls this send future to completion.
+  ///
+  /// # Panics
+  ///
+  /// Panics if polled again after returning [`Poll::Ready`].
   #[inline(always)]
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
     // SAFETY: `item`, `node_init`, and `registered` are unpinned metadata; initialized `node` stays pinned.

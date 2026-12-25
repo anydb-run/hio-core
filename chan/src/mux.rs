@@ -11,7 +11,9 @@ use std::{sync::Arc, time::Instant};
 use hio_queue::RawQueue;
 
 /// Non-zero form of the default per-turn drain weight.
-const DEFAULT_WEIGHT_NZ: NonZeroUsize = NonZeroUsize::new(DEFAULT_WEIGHT).unwrap();
+const DEFAULT_WEIGHT_NZ: NonZeroUsize = NonZeroUsize::MIN.saturating_add(DEFAULT_WEIGHT - 1);
+
+const _: () = assert!(DEFAULT_WEIGHT > 0);
 
 use crate::{
   async_tx::AsyncTx,

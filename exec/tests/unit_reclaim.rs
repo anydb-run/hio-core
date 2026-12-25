@@ -1,16 +1,15 @@
 //! Reclaim hook registration, clearing and weak-owner behavior.
 
-use alloc::rc::Rc;
+#![cfg(feature = "std")]
+
 use core::cell::Cell;
+use std::rc::Rc;
 
-use super::*;
-use crate::CoreContext;
+use hio_exec::{__test_reclaim::ReclaimHookList, CoreContext, RECLAIM_INTERVAL_NS, ReclaimSlot};
+use hio_trait::ReclaimHook;
 
-/// Hook that registers a sibling the first time its destructor runs.
 struct RegisterOnDrop {
-  /// List the destructor re-enters.
   list: *const ReclaimHookList,
-  /// Guards against a destructor that fires more than once.
   fired: Cell<bool>,
 }
 
@@ -24,22 +23,19 @@ impl Drop for RegisterOnDrop {
       return;
     }
     // SAFETY: `clear` owns the list for the whole call and drops this hook
-    // synchronously inside it, so the pointer stays valid.
+    // synchronously inside it.
     let list = unsafe { &*self.list };
     list.register(Rc::new(NoopHook), 0);
   }
 }
 
-/// Hook that does nothing; stands in for a reentrantly registered sibling.
 struct NoopHook;
 
 impl ReclaimHook for NoopHook {
   fn on_reclaim(&self, _now_ns: u64) {}
 }
 
-/// Hook that counts the reclaim ticks it receives.
 struct TickHook {
-  /// Ticks offered so far.
   cnt: Rc<Cell<usize>>,
 }
 
@@ -49,8 +45,6 @@ impl ReclaimHook for TickHook {
   }
 }
 
-/// A clock at `u64::MAX` has no next reclaim interval, so the list and the
-/// context report no deadline and never replay the hooks on every turn.
 #[test]
 fn saturated_clock_has_no_reclaim_deadline() {
   let cnt = Rc::new(Cell::new(0));
@@ -66,8 +60,6 @@ fn saturated_clock_has_no_reclaim_deadline() {
   assert_eq!(list.run_due(u64::MAX), 0);
   assert_eq!(cnt.get(), 0, "a saturated deadline must not fire hooks");
 
-  // The context follows the same rule on every turn instead of busy-looping on
-  // a deadline the clock already reached.
   let ctx = CoreContext::with_now_ns(u64::MAX);
   let id = ctx.register_reclaim(Rc::new(TickHook {
     cnt: Rc::clone(&cnt),
@@ -76,14 +68,12 @@ fn saturated_clock_has_no_reclaim_deadline() {
   let stat = ctx.advance_time(u64::MAX);
   assert_eq!(stat.reclaimed, 0);
   assert_eq!(cnt.get(), 0);
-  // A clock one interval below the end of the timeline still has a deadline.
   assert!(ctx.unregister_reclaim(id));
   let ctx = CoreContext::with_now_ns(u64::MAX - RECLAIM_INTERVAL_NS);
   ctx.register_reclaim(Rc::new(NoopHook));
   assert_eq!(ctx.next_reclaim_ns(), Some(u64::MAX));
 }
 
-/// A hook destructor that re-enters `register` must not survive `clear`.
 #[test]
 fn clear_drops_hooks_registered_during_drop() {
   let list = ReclaimHookList::new(0, 1);
@@ -102,7 +92,6 @@ fn clear_drops_hooks_registered_during_drop() {
   );
 }
 
-/// Dropping an armed slot outside any entered context must still remove the hook.
 #[test]
 fn dropping_a_reclaim_slot_outside_an_entered_context_unregisters_it() {
   let ctx = CoreContext::new();
@@ -113,7 +102,6 @@ fn dropping_a_reclaim_slot_outside_an_entered_context_unregisters_it() {
       .arm(Rc::new(NoopHook))
       .expect("register on the entered context")
   };
-  // The slot leaves the drive loop, so no context is entered any more.
   drop(slot);
   let _guard = ctx.enter();
   assert!(
@@ -122,8 +110,6 @@ fn dropping_a_reclaim_slot_outside_an_entered_context_unregisters_it() {
   );
 }
 
-/// A slot armed on one context must never remove a hook of another one, even
-/// when the other context is the innermost one while it drops.
 #[test]
 fn dropping_a_slot_of_one_context_never_touches_another_context() {
   let a = CoreContext::new();
@@ -138,7 +124,6 @@ fn dropping_a_slot_of_one_context_never_touches_another_context() {
     b.register_reclaim(Rc::new(NoopHook))
   };
   {
-    // A different context is innermost while A's slot drops.
     let _guard = b.enter();
     drop(slot);
   }

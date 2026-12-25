@@ -90,7 +90,7 @@ impl ChaosCfg {
       short_io_pct: 35,
       short_max_len: 64,
       enobufs_pct: 15,
-      zc_notif_delay_max: NonZeroU32::new(3).unwrap(),
+      zc_notif_delay_max: NonZeroU32::MIN.saturating_add(2),
       stale_cqe_pct: 30,
       reclaim_every_tick: 16,
       pipe_cap: PIPE_CAP,

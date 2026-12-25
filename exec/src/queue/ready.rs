@@ -76,15 +76,16 @@ impl<const CAP: usize> ReadyQueue<CAP> {
   }
 
   /// Number of tasks held in the fixed ring.
+  #[doc(hidden)]
   #[inline]
-  pub(crate) fn ring_len(&self) -> usize {
+  pub fn ring_len(&self) -> usize {
     self.tail.wrapping_sub(self.head) as usize
   }
 
   /// Number of tasks linked in the overflow chain.
+  #[doc(hidden)]
   #[inline]
-  #[cfg(test)]
-  pub(crate) fn overflow_len(&self) -> usize {
+  pub fn overflow_len(&self) -> usize {
     self.overflow_len
   }
 
@@ -126,8 +127,8 @@ impl<const CAP: usize> ReadyQueue<CAP> {
   }
 
   /// Removes the oldest task in strict FIFO order.
-  #[cfg(test)]
-  pub(crate) fn pop_fifo(&mut self) -> Option<NonNull<TaskHdr>> {
+  #[doc(hidden)]
+  pub fn pop_fifo(&mut self) -> Option<NonNull<TaskHdr>> {
     pop_ring_fifo(
       &mut self.ring,
       &mut self.head,
@@ -285,3 +286,5 @@ pub struct DriveStat {
   /// Whether the queue still holds work after the round.
   pub has_more: bool,
 }
+
+const _: () = assert!(size_of::<ReadyQueue>() == 2088);

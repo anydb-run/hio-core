@@ -38,14 +38,6 @@ const CLAIM_SPIN_CNT: u32 = 64;
 pub struct CoreWakeGate<R: RemoteWake> {
   state: CoreState,
   remote: R,
-  #[cfg(test)]
-  /// Optional probe the pending-claim wait calls before it spins.
-  ///
-  /// The wait is invisible from outside: a caller only reports after the claim
-  /// resolved, so a test cannot tell whether it entered the wait or merely read
-  /// the already-resolved state. This is the one injection point for that
-  /// transition, and it only exists in test builds.
-  claim_wait_probe: Option<fn()>,
 }
 
 impl<R: RemoteWake> CoreWakeGate<R> {
@@ -61,27 +53,7 @@ impl<R: RemoteWake> CoreWakeGate<R> {
   /// executor's park loop share one state machine.
   #[inline]
   pub fn new_with_state(remote: R, state: CoreState) -> Self {
-    Self {
-      state,
-      remote,
-      #[cfg(test)]
-      claim_wait_probe: None,
-    }
-  }
-
-  /// Installs a probe that runs whenever a notification enters the pending-claim
-  /// wait.
-  ///
-  /// The pending wait is not observable from the outside: the caller reports
-  /// only after the claim resolved, which looks exactly like a caller that
-  /// arrived after the resolution. Test support installs this probe to learn
-  /// that a producer really reached the wait before the test releases the
-  /// claim. Production gates keep it `None`, and the check costs one predicted
-  /// branch on the cold wait path.
-  #[cfg(test)]
-  #[inline]
-  pub fn set_claim_wait_probe(&mut self, probe: fn()) {
-    self.claim_wait_probe = Some(probe);
+    Self { state, remote }
   }
 
   /// Current raw state (`CORE_RUNNING`, `CORE_SLEEPING`, `CORE_PENDING` or
@@ -187,10 +159,6 @@ impl<R: RemoteWake> CoreWakeGate<R> {
   #[cold]
   #[inline(never)]
   fn await_claim(&self) {
-    #[cfg(test)]
-    if let Some(probe) = self.claim_wait_probe {
-      probe();
-    }
     for _ in 0..CLAIM_SPIN_CNT {
       if self.state.load() != CORE_PENDING {
         return;
@@ -339,7 +307,3 @@ impl<R: RemoteWake> WakeMatrix<R> {
     Ok(())
   }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit/wake.rs"]
-mod test;

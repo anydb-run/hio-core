@@ -326,8 +326,8 @@ impl SharedPark for OsSharedPark {
   }
 }
 
-#[cfg(all(feature = "std", any(target_os = "windows", test)))]
-mod wait_time;
+#[cfg(all(feature = "std", target_os = "windows"))]
+pub(crate) mod wait_time;
 
 #[cfg(all(feature = "std", target_os = "windows", not(miri)))]
 pub(crate) mod win_impl;

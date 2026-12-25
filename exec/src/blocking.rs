@@ -53,11 +53,13 @@ pub struct BlockingCfg {
   pub worker_init: Option<WorkerInit>,
 }
 
+const _: () = assert!(DEFAULT_MAX_THREAD > 0);
+
 impl BlockingCfg {
   /// Creates the conservative default configuration.
   pub const fn new() -> Self {
     Self {
-      max_thread: NonZeroUsize::new(DEFAULT_MAX_THREAD).unwrap(),
+      max_thread: NonZeroUsize::MIN.saturating_add(DEFAULT_MAX_THREAD - 1),
       idle_timeout: DEFAULT_IDLE_TIMEOUT,
       stack_size: None,
       worker_init: None,
@@ -304,6 +306,11 @@ mod cold_pool {
     ///
     /// A worker starts when every live worker is busy, up to `max_thread`; a
     /// closed pool returns a handle completing with [`crate::ExecError::Closed`].
+    ///
+    /// # Panics
+    ///
+    /// Panics when reaping an exited worker thread that unwound (for example
+    /// from a panicking [`BlockingCfg::worker_init`] hook).
     pub fn spawn<F, R>(&self, f: F) -> BlockingHandle<R>
     where
       F: FnOnce() -> R + Send + 'static,
@@ -433,6 +440,11 @@ mod cold_pool {
     ///
     /// The queued jobs complete with [`crate::ExecError::Closed`] before any worker is
     /// joined, so an awaiting handle never hangs on a pool that goes away.
+    ///
+    /// # Panics
+    ///
+    /// Panics when a joined worker thread unwound (for example from a
+    /// panicking [`BlockingCfg::worker_init`] hook).
     pub fn shutdown(&self) {
       self.shutdown_inner(false);
     }

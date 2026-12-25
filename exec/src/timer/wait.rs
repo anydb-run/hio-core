@@ -273,6 +273,11 @@ impl Sleep {
 impl Future for Sleep {
   type Output = ();
 
+  /// Polls this timer wait to completion.
+  ///
+  /// # Panics
+  ///
+  /// Panics on first arming when no [`crate::CoreContext`] is entered.
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
     // Only shared access is taken, so no `&mut Sleep` ever aliases a wheel write
     // into the node. The first poll materializes the node inside `arm_slot`.

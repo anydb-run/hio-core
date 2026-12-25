@@ -31,10 +31,10 @@ const ESCAPE_MASK: u32 = CLOSED_BIT - 1;
 /// Every increment of [`OwnerState::local_cnt`] that reaches this mark drains
 /// [`RootSignal::escaped`] into the local count, so both counters track the
 /// live references instead of drifting toward [`CLOSED_BIT`].
-#[cfg(not(any(test, miri)))]
+#[cfg(not(miri))]
 const ESCAPE_RECLAIM_THRESHOLD: u32 = 1 << 20;
 /// Reduced drain mark that keeps the regression test cheap under Miri.
-#[cfg(any(test, miri))]
+#[cfg(miri)]
 const ESCAPE_RECLAIM_THRESHOLD: u32 = 1 << 4;
 
 /// Hard cap of live local references, far below [`CLOSED_BIT`].
@@ -427,6 +427,51 @@ impl Drop for RootWake {
   }
 }
 
-#[cfg(all(test, feature = "std"))]
-#[path = "../../tests/unit/exec.rs"]
-mod test;
+#[cfg(feature = "std")]
+#[doc(hidden)]
+pub mod __test_exec {
+  use alloc::sync::Arc;
+  use core::{sync::atomic::Ordering, task::Waker};
+
+  use hio_trait::RemoteWake;
+
+  use super::{CLOSED_BIT, ESCAPE_RECLAIM_THRESHOLD, RootWake};
+  use crate::task::current_owner_id;
+
+  pub const __CLOSED_BIT: u32 = CLOSED_BIT;
+  pub const __ESCAPE_RECLAIM_THRESHOLD: u32 = ESCAPE_RECLAIM_THRESHOLD;
+
+  pub struct TestRootWake(RootWake);
+
+  impl TestRootWake {
+    pub fn new<W: RemoteWake>(wake: W) -> Self {
+      Self(RootWake::new(current_owner_id(), wake))
+    }
+
+    pub fn waker(&self) -> Waker {
+      self.0.waker()
+    }
+
+    pub fn set_wake<W: RemoteWake>(&self, wake: W) {
+      self.0.set_wake(wake);
+    }
+
+    pub fn take_woken(&self) -> bool {
+      self.0.take_woken().woken
+    }
+
+    pub fn close(&self) {
+      self.0.close();
+    }
+
+    pub fn local_cnt(&self) -> u32 {
+      self.0.sig.owner.local_cnt.get()
+    }
+
+    pub fn escaped(&self) -> u32 {
+      self.0.sig.escaped.load(Ordering::Acquire)
+    }
+  }
+
+  pub fn drop_arc_root<W: RemoteWake>(_w: Arc<W>) {}
+}

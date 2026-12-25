@@ -10,7 +10,3 @@ pub use core::Select;
 
 pub use mode::SelectMode;
 pub use token::{RawTok, SelectRaw, SelectRx, SelectToken};
-
-#[cfg(test)]
-#[path = "../tests/unit/select.rs"]
-mod locality_test;

@@ -107,7 +107,7 @@ impl MockNet {
         .ok_or_else(|| err(io::ErrorKind::ConnectionRefused, TXT_REFUSED))?;
       (
         ep.local_addr
-          .expect("a listener found by its address is bound"),
+          .ok_or_else(|| err(io::ErrorKind::ConnectionRefused, TXT_REFUSED))?,
         ep.cfg,
       )
     };
@@ -172,13 +172,10 @@ impl MockNet {
       {
         end.accept_sq.pop_front();
       }
-      if let Some(server_ep) = self.ep_map.get(&server) {
-        return Ok((
-          server,
-          server_ep
-            .peer_addr
-            .expect("a linked stream endpoint has a peer"),
-        ));
+      if let Some(server_ep) = self.ep_map.get(&server)
+        && let Some(peer_addr) = server_ep.peer_addr
+      {
+        return Ok((server, peer_addr));
       }
     }
   }

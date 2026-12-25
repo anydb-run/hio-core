@@ -14,10 +14,6 @@ use core::{
 
 use crate::{pad::CachePad, raw::RawQueue};
 
-#[cfg(test)]
-#[path = "../tests/unit/seg_shard_common.rs"]
-pub(crate) mod seg_shard_common;
-
 /// Number of producer lanes; a power of two so the lane index masks directly.
 pub(crate) const SHARD_CNT: usize = 16;
 /// Mask selecting one lane out of a [`SHARD_CNT`] bitmap.
