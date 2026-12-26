@@ -1,96 +1,114 @@
-//! `MultiWait` must release a replaced wait handle outside its registry lock.
+//! `MultiWait` behavioral contract tests: re-entrant waker drop and multi-selector wake preservation.
 
 use core::{
-  ptr,
-  sync::atomic::{AtomicPtr, Ordering},
-  task::{RawWaker, RawWakerVTable, Waker},
+  pin::pin,
+  sync::atomic::{AtomicUsize, Ordering},
+  task::{Context, Poll, Waker},
 };
-use std::sync::Arc;
+use std::{sync::Arc, task::Wake};
 
 use hio_chan::{
-  sel_state::{SelHandle, SelState},
+  Select, SelectMode, mpmc,
   wait::{MultiWait, WaitReg},
 };
-use parking_lot::{Mutex, MutexGuard};
 
-/// Registry observed from the drop branch of a probe waker.
-static TARGET: AtomicPtr<MultiWait> = AtomicPtr::new(ptr::null_mut());
+struct CountWaker(AtomicUsize);
 
-/// Serializes the tests that publish `TARGET`, because the probe drop branch
-/// reads whatever registry the last publisher stored.
-static TARGET_LOCK: Mutex<()> = Mutex::new(());
+impl Wake for CountWaker {
+  fn wake(self: Arc<Self>) {
+    self.0.fetch_add(1, Ordering::Relaxed);
+  }
 
-fn target_guard() -> MutexGuard<'static, ()> {
-  TARGET_LOCK.lock()
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.fetch_add(1, Ordering::Relaxed);
+  }
 }
 
-fn probe_raw() -> RawWaker {
-  RawWaker::new(ptr::null(), &PROBE_VTABLE)
+struct ReentrantProbe(Arc<MultiWait>, AtomicUsize);
+
+impl Wake for ReentrantProbe {
+  fn wake(self: Arc<Self>) {
+    self.1.fetch_add(1, Ordering::Relaxed);
+  }
 }
 
-static PROBE_VTABLE: RawWakerVTable = RawWakerVTable::new(
-  |_| probe_raw(),
-  |_| {},
-  |_| {},
-  |_| {
-    // SAFETY: `TARGET` names the `MultiWait` that outlives this poll.
-    let mw = unsafe { &*TARGET.load(Ordering::Relaxed) };
-    assert!(
-      mw.__is_unlocked(),
-      "the replaced wait handle was dropped while the registry lock was held"
-    );
-  },
-);
+impl Drop for ReentrantProbe {
+  fn drop(&mut self) {
+    // Re-entering `MultiWait::wake_one` inside `Waker::drop` would deadlock if
+    // the replaced handle were dropped while `MultiWait`'s mutex was held.
+    let _ = self.0.wake_one();
+  }
+}
+
+fn reentrant_waker(mw: Arc<MultiWait>) -> Waker {
+  Waker::from(Arc::new(ReentrantProbe(mw, AtomicUsize::new(0))))
+}
 
 #[test]
 fn replacing_an_async_waker_drops_the_old_handle_outside_the_lock() {
-  let _guard = target_guard();
-  let mw = MultiWait::new();
-  TARGET.store(ptr::from_ref(&mw).cast_mut(), Ordering::Relaxed);
+  let mw = Arc::new(MultiWait::new());
   let node = MultiWait::new_async_node();
-  // SAFETY: this test owns `mw` for the whole synchronous poll.
-  let a = unsafe { Waker::from_raw(probe_raw()) };
+  let a = reentrant_waker(Arc::clone(&mw));
   // SAFETY: `node` stays pinned on this stack for the whole test.
-  assert!(unsafe { mw.reg_async(&node, &a) });
-  // SAFETY: same pinning contract.
-  assert!(unsafe { mw.reg_async(&node, Waker::noop()) });
-  // SAFETY: the node is still owned by this scope.
-  let _ = unsafe { mw.cancel_async(&node) };
+  unsafe {
+    assert!(mw.reg_async(&node, &a));
+    assert!(mw.reg_async(&node, Waker::noop()));
+    let _ = mw.cancel_async(&node);
+  }
 }
 
 #[test]
 fn replacing_an_edge_async_waker_drops_the_old_handle_outside_the_lock() {
-  let _guard = target_guard();
-  let mw = MultiWait::new();
-  TARGET.store(ptr::from_ref(&mw).cast_mut(), Ordering::Relaxed);
+  let mw = Arc::new(MultiWait::new());
   let node = MultiWait::new_async_node();
-  // SAFETY: this test owns `mw` for the whole synchronous poll.
-  let a = unsafe { Waker::from_raw(probe_raw()) };
+  let a = reentrant_waker(Arc::clone(&mw));
   // SAFETY: `node` stays pinned on this stack for the whole test.
-  assert!(unsafe { mw.reg_async_edge(&node, &a) });
-  // SAFETY: same pinning contract.
-  assert!(unsafe { mw.reg_async_edge(&node, Waker::noop()) });
-  // SAFETY: the node is still owned by this scope.
-  let _ = unsafe { mw.cancel_async(&node) };
+  unsafe {
+    assert!(mw.reg_async_edge(&node, &a));
+    assert!(mw.reg_async_edge(&node, Waker::noop()));
+    let _ = mw.cancel_async(&node);
+  }
 }
 
 #[test]
-fn arm_window_wake_keeps_the_selector_bit() {
-  let mw = MultiWait::new();
-  let state = SelState::new();
-  assert!(mw.add_sel(SelHandle::__new(Arc::clone(&state), 0)));
-  state.set_armed(true);
-  mw.arm_sel();
-  assert!(!state.is_armed(), "the wait kind must still be unpublished");
-  assert!(mw.has_waiter(), "arming must publish the selector bit");
+fn multi_selector_arm_window_preserves_wake() {
+  let (tx, rx) = mpmc::bounded_block::<u64>(4);
+  let mut sel1 = Select::new(SelectMode::Rr);
+  let mut sel2 = Select::new(SelectMode::Rr);
+  sel1.add(&rx).expect("add sel1");
+  sel2.add(&rx).expect("add sel2");
 
-  let _ = mw.wake_one();
-  assert!(
-    mw.has_waiter(),
-    "a wake inside the arm window must not clear the selector bit"
-  );
+  let w1 = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let w2 = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let wk1 = Waker::from(Arc::clone(&w1));
+  let wk2 = Waker::from(Arc::clone(&w2));
+  let mut cx1 = Context::from_waker(&wk1);
+  let mut cx2 = Context::from_waker(&wk2);
 
-  state.set_armed(false);
-  mw.__sync_sel_armed();
-  assert!(!mw.has_waiter(), "disarming must clear the selector bit");
+  {
+    let mut fut1 = pin!(sel1.select_async());
+    let mut fut2 = pin!(sel2.select_async());
+    assert!(fut1.as_mut().poll(&mut cx1).is_pending());
+    assert!(fut2.as_mut().poll(&mut cx2).is_pending());
+
+    tx.try_send(11).expect("send 11");
+    assert_eq!(w1.0.load(Ordering::Relaxed), 1);
+    assert_eq!(w2.0.load(Ordering::Relaxed), 1);
+
+    match fut1.as_mut().poll(&mut cx1) {
+      Poll::Ready(Ok(tok)) => assert_eq!(tok.recv(&rx), 11),
+      other => panic!("sel1 missed wake: {}", other.is_ready()),
+    }
+  }
+
+  // Disarming `sel1` must not break later wakes on `sel2`.
+  drop(sel1);
+  let mut fut2_again = pin!(sel2.select_async());
+  assert!(fut2_again.as_mut().poll(&mut cx2).is_pending());
+  tx.try_send(22).expect("send 22");
+  assert_eq!(w2.0.load(Ordering::Relaxed), 2);
+  match fut2_again.as_mut().poll(&mut cx2) {
+    Poll::Ready(Ok(tok)) => assert_eq!(tok.recv(&rx), 22),
+    other => panic!("sel2 missed wake after sel1 drop: {}", other.is_ready()),
+  }
 }

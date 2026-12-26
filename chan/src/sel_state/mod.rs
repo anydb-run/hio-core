@@ -5,6 +5,7 @@
 //! blocks indexed in O(1) without locking on producer hot notifications.
 
 use core::{
+  mem::size_of,
   ptr::{self, NonNull},
   sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
   task::Waker,
@@ -143,13 +144,6 @@ impl SelState {
     } else {
       Err(SelectError::Full)
     }
-  }
-
-  /// Test-only forwarder for `check_slot`.
-  #[doc(hidden)]
-  #[inline]
-  pub const fn __check_slot(slot_idx: usize) -> Result<(), SelectError> {
-    Self::check_slot(slot_idx)
   }
 
   /// Ensures bitmap storage exists for an accepted `slot_idx`.
@@ -347,6 +341,16 @@ impl SelState {
       barrier::sc_edge();
     }
     self.wake_waiter(sc);
+  }
+
+  /// Marks `slot_idx` ready in the bitmap without triggering a waiter wake.
+  #[inline]
+  pub(crate) fn set_bit(&self, slot_idx: usize) {
+    let word_idx = slot_idx >> 6;
+    let bit = 1u64 << (slot_idx & 63);
+    if let Some(word) = self.word_ref(word_idx) {
+      word.fetch_or(bit, Ordering::AcqRel);
+    }
   }
 
   /// Clears readiness bit for `slot_idx` (call only when slot confirmed empty).
@@ -716,3 +720,5 @@ pub(crate) trait SelBlock<'a>: SelArmed {
 mod handle;
 pub(crate) use handle::SelArmedGuard;
 pub use handle::SelHandle;
+
+const _: () = assert!(size_of::<SelState>() <= 256);

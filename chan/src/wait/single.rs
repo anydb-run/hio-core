@@ -177,22 +177,6 @@ impl SingleWait {
       return None;
     }
     let sc = self.sc();
-    // Lockless claim of a lone futex waiter, the common MPSC case: no selector
-    // or UI hook is bound, so a single `compare_exchange` consumes the wait
-    // token instead of serializing every waking producer on `SW_LOCK_BIT`.
-    if fast == SW_FUTEX
-      && self
-        .inner
-        .state
-        .st
-        .compare_exchange(SW_FUTEX, SW_EMPTY, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-      if self.inner.wake.futex.swap(FUTEX_DONE, Ordering::AcqRel) == FUTEX_PARKED {
-        park::wake_one(&self.inner.wake.futex);
-      }
-      return Some(false);
-    }
     let prev = self.lock_state();
     let kind = prev & SW_KIND_MASK;
     let (waker, waiter_tid) = if kind == SW_ASYNC {
@@ -287,9 +271,7 @@ impl SingleWait {
     }
     self.inner.wake.futex.store(FUTEX_INIT, Ordering::Release);
     // A previous async wake leaves `SW_WOKEN_BIT` behind so its owner can cancel
-    // without the lock. A blocking registration has no async owner to observe
-    // it, and leaving it set would keep `wake_one` off the lockless
-    // `fast == SW_FUTEX` path forever after a single async wake.
+    // without the lock. A blocking registration has no async owner to observe it.
     let next = (prev & !(SW_KIND_MASK | SW_WOKEN_BIT)) | SW_FUTEX;
     self.publish_state(next);
     true
@@ -457,22 +439,26 @@ impl WaitReg for SingleWait {
     self.finish_blocking_impl()
   }
 
-  const NEEDS_NODE: bool = false;
+  type BlockSlot = ();
+
+  #[inline]
+  fn new_block_slot() {}
+
   const TRACK_WAITER: bool = true;
   const HAS_MULTI_WAITER: bool = false;
 
   #[inline]
-  unsafe fn reg_blocking_opt(&self, _node: Option<&BlockNode>) -> bool {
+  unsafe fn reg_blocking_slot(&self, _slot: &()) -> bool {
     self.reg_blocking_impl()
   }
 
   #[inline]
-  unsafe fn park_blocking_opt(&self, _node: Option<&BlockNode>, timeout: Option<Duration>) {
+  unsafe fn park_blocking_slot(&self, _slot: &(), timeout: Option<Duration>) {
     self.park_blocking_impl(timeout);
   }
 
   #[inline]
-  unsafe fn finish_blocking_opt(&self, _node: Option<&BlockNode>) -> bool {
+  unsafe fn finish_blocking_slot(&self, _slot: &()) -> bool {
     self.finish_blocking_impl()
   }
 
@@ -694,21 +680,4 @@ impl WaitReg for SingleWait {
     }
     self.unlock_state(prev);
   }
-}
-
-impl SingleWait {
-  /// Returns the current wait-state byte.
-  #[doc(hidden)]
-  #[inline]
-  pub fn __state_byte(&self) -> u8 {
-    self.inner.state.st.load(Ordering::Acquire)
-  }
-
-  /// Wait-state constant for an empty registry.
-  #[doc(hidden)]
-  pub const __SW_EMPTY: u8 = SW_EMPTY;
-
-  /// Wait-state constant for a parked futex waiter.
-  #[doc(hidden)]
-  pub const __SW_FUTEX: u8 = SW_FUTEX;
 }

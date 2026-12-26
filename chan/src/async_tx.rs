@@ -43,9 +43,7 @@ unsafe fn cancel_send<F: Flavor>(
 ) -> bool {
   // SAFETY: forwarded from this function's contract.
   let was_woken = unsafe { shared.tx_wait.cancel_async(node) };
-  if F::TxReg::HAS_MULTI_WAITER && was_woken && !shared.inner.queue().is_full() {
-    shared.tx_wait.wake_one();
-  }
+  shared.relay_send_baton(was_woken);
   was_woken
 }
 
@@ -90,26 +88,21 @@ impl<'a, F: Flavor> SendWait<'a, F> {
     }
   }
 
+  /// Unlinks any active wait registration while relaying unconsumed wake batons.
+  #[inline]
+  fn unlink_wait(&mut self) {
+    if self.registered {
+      // SAFETY: `self.registered` implies `self.node_init`, and `self.node` stays pinned until unlinked.
+      let _ = unsafe { cancel_send(self.shared, self.node.assume_init_ref()) };
+      self.registered = false;
+    }
+  }
+
   /// Unlinks any active wait registration (relaying unconsumed wake batons)
   /// and drops the async wait node if initialized.
   #[inline]
   pub(crate) fn finish(&mut self) {
-    if self.registered {
-      // SAFETY: `self.registered` implies `self.node_init`, and `self.node` stays pinned until unlinked.
-      let was_woken = unsafe {
-        self
-          .shared
-          .tx_wait
-          .cancel_async(self.node.assume_init_ref())
-      };
-      self.registered = false;
-      // Relay the baton whenever capacity remains, even if a timeout already
-      // reclaimed the payload: the wake token belongs to the next parked
-      // sender, matching `cancel_send` and `RecvFut::drop`.
-      if F::TxReg::HAS_MULTI_WAITER && was_woken && !self.shared.is_full() {
-        self.shared.tx_wait.wake_one();
-      }
-    }
+    self.unlink_wait();
     if self.node_init {
       self.node_init = false;
       // SAFETY: `node_init` was true and any link in `tx_wait` was unlinked above.
@@ -121,16 +114,7 @@ impl<'a, F: Flavor> SendWait<'a, F> {
   #[cold]
   #[inline(never)]
   fn poll_closed(&mut self, val: F::Item) -> SendStep<F::Item> {
-    if self.registered {
-      // SAFETY: `self.registered` implies `self.node_init` and `self.node` stays pinned.
-      let _ = unsafe {
-        self
-          .shared
-          .tx_wait
-          .cancel_async(self.node.assume_init_ref())
-      };
-      self.registered = false;
-    }
+    self.unlink_wait();
     SendStep::Ready(Err(SendErr(val)))
   }
 
@@ -145,19 +129,21 @@ impl<'a, F: Flavor> SendWait<'a, F> {
     // consumer needs to drain the ring.
     let mut v = val;
     for _ in 0..self.shared.send_full_spin_step() {
+      if self.shared.is_tx_closed() {
+        return self.poll_closed(v);
+      }
       spin_loop();
       match try_push_one(self.shared, v) {
         Ok(()) => {
-          if self.registered {
-            // SAFETY: `self.registered` implies `self.node_init` and `self.node` stays pinned.
-            let _ = unsafe { cancel_send(self.shared, self.node.assume_init_ref()) };
-            self.registered = false;
-          }
-          self.shared.on_send();
+          self.unlink_wait();
+          self.shared.on_send_published();
           return SendStep::Ready(Ok(()));
         }
         Err(returned) => v = returned,
       }
+    }
+    if self.shared.is_tx_closed() {
+      return self.poll_closed(v);
     }
     let node_ref = if self.node_init {
       // SAFETY: `self.node_init` guarantees `self.node` was initialized earlier on this wait state.
@@ -174,10 +160,7 @@ impl<'a, F: Flavor> SendWait<'a, F> {
     self.registered = true;
 
     if self.shared.is_tx_closed() {
-      // SAFETY: unlinks `node_ref` cleanly while pinned.
-      let _ = unsafe { self.shared.tx_wait.cancel_async(node_ref) };
-      self.registered = false;
-      return SendStep::Ready(Err(SendErr(v)));
+      return self.poll_closed(v);
     }
 
     // Post-registration Dekker recheck uses `try_push` so it keeps the bounded
@@ -185,13 +168,17 @@ impl<'a, F: Flavor> SendWait<'a, F> {
     // SAFETY: the channel handle owns the producer endpoint for this flavor.
     match unsafe { self.shared.inner.queue().try_push(v) } {
       Ok(()) => {
-        // SAFETY: unlinks `node_ref` cleanly while pinned.
-        let _ = unsafe { cancel_send(self.shared, node_ref) };
-        self.registered = false;
-        self.shared.on_send();
+        self.unlink_wait();
+        self.shared.on_send_published();
         SendStep::Ready(Ok(()))
       }
-      Err(returned) => SendStep::Pending(returned),
+      Err(returned) => {
+        if self.shared.is_tx_closed() {
+          self.poll_closed(returned)
+        } else {
+          SendStep::Pending(returned)
+        }
+      }
     }
   }
 
@@ -207,12 +194,8 @@ impl<'a, F: Flavor> SendWait<'a, F> {
     if !this.shared.is_tx_closed() {
       match try_push_one(this.shared, val) {
         Ok(()) => {
-          if this.registered {
-            // SAFETY: `this.registered` implies `this.node_init` and `this.node` stays pinned.
-            let _ = unsafe { cancel_send(this.shared, this.node.assume_init_ref()) };
-            this.registered = false;
-          }
-          this.shared.on_send();
+          this.unlink_wait();
+          this.shared.on_send_published();
           return SendStep::Ready(Ok(()));
         }
         Err(v) => return this.poll_slow(cx, v),

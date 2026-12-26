@@ -131,7 +131,11 @@ pub use mpmc_ring::MpmcRing;
 pub use mpsc_ring::MpscRing;
 pub use one::{OneMpmc, OneMpsc, OneSpsc};
 #[cfg(feature = "std")]
-pub use oneshot::{OneshotRx, OneshotTx, RecvErr, TryRecvErr, oneshot};
+pub use oneshot::{
+  OneshotExt, OneshotKernel, OneshotRx, OneshotTx, OneshotWaker, RawOneshotPair, RawOneshotTx,
+  RecvErr, RecvTimeoutErr as OneshotRecvTimeoutErr, RxCore, TryRecvErr, oneshot,
+  oneshot_from_kernel,
+};
 pub use pad::CachePad;
 #[cfg(feature = "std")]
 pub use park_shared::OsSharedPark;

@@ -18,7 +18,7 @@ const _: () = assert!(DEFAULT_WEIGHT > 0);
 use crate::{
   async_tx::AsyncTx,
   block_tx::MTx,
-  error::{RecvErr, RecvTimeoutErr, TryRecvErr},
+  error::{RecvErr, RecvTimeoutErr, SelectError, TryRecvErr},
   flavor::{FlavorMp, FlavorNew, FlavorSelect},
   sel_state::{SLOT_CAP, SelArmed, SelArmedGuard, SelAsyncGuard, SelBlock, SelHandle, SelState},
   shared::{ChanShared, async_sc_cap, deadline_after},
@@ -86,11 +86,29 @@ impl<F: FlavorSelect> Multiplex<F> {
   }
 
   /// Creates, binds, and attaches a new bounded stream with per-turn drain weight `weight`.
-  fn attach_stream(&mut self, cap: usize, weight: NonZeroUsize) -> Arc<ChanShared<F>>
+  fn try_attach_stream(
+    &mut self,
+    cap: usize,
+    weight: NonZeroUsize,
+  ) -> Result<Arc<ChanShared<F>>, SelectError>
   where
     F: FlavorNew,
   {
     let slot_idx = self.chan_li.len();
+    SelState::check_slot(slot_idx)?;
+    Ok(self.attach_stream_unchecked(slot_idx, cap, weight))
+  }
+
+  /// Attaches a stream after `slot_idx < SLOT_CAP` has been verified.
+  fn attach_stream_unchecked(
+    &mut self,
+    slot_idx: usize,
+    cap: usize,
+    weight: NonZeroUsize,
+  ) -> Arc<ChanShared<F>>
+  where
+    F: FlavorNew,
+  {
     // A flavor may ignore the requested bound (unbounded queues) or fix it
     // (`One`), so the stream's protocol follows the constructed queue's own
     // capacity. The selector keeps the strictest edge any attached stream needs.
@@ -98,15 +116,8 @@ impl<F: FlavorSelect> Multiplex<F> {
     let sc = async_sc_cap(flavor.queue().cap());
     self.sc_all &= sc;
     let shared = ChanShared::new_sc(flavor, sc, sc);
-    // `Multiplex` owns every stream it registers, so it can only guard its own
-    // slot budget; the shared `SelState` growth below stays infallible.
-    assert!(
-      SelState::check_slot(slot_idx).is_ok(),
-      "Multiplex supports at most {SLOT_CAP} streams"
-    );
     let handle = SelHandle::new(Arc::clone(&self.state), slot_idx);
-    let bound = shared.rx_wait.add_sel(handle);
-    debug_assert!(bound, "a freshly built stream has no selector binding");
+    let _ = shared.rx_wait.add_sel(handle);
     self.chan_li.push(MuxChan {
       shared: Arc::clone(&shared),
       weight: weight.get(),
@@ -117,6 +128,54 @@ impl<F: FlavorSelect> Multiplex<F> {
   }
 
   /// Creates and attaches a new bounded stream sender with `DEFAULT_WEIGHT`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SelectError::Full`] once the multiplexer holds [`SLOT_CAP`] streams.
+  #[inline]
+  pub fn try_bounded_tx(&mut self, cap: usize) -> Result<MTx<F>, SelectError>
+  where
+    F: FlavorNew + FlavorMp,
+  {
+    self.try_bounded_tx_with_weight(cap, DEFAULT_WEIGHT_NZ)
+  }
+
+  /// Creates and attaches a new stream sender with per-turn drain weight `weight`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SelectError::Full`] once the multiplexer holds [`SLOT_CAP`] streams.
+  pub fn try_bounded_tx_with_weight(
+    &mut self,
+    cap: usize,
+    weight: NonZeroUsize,
+  ) -> Result<MTx<F>, SelectError>
+  where
+    F: FlavorNew + FlavorMp,
+  {
+    self.try_attach_stream(cap, weight).map(MTx::from_shared)
+  }
+
+  /// Creates and attaches a new exclusive async bounded stream sender with `DEFAULT_WEIGHT`.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`SelectError::Full`] once the multiplexer holds [`SLOT_CAP`] streams.
+  #[inline]
+  pub fn try_bounded_async_tx(&mut self, cap: usize) -> Result<AsyncTx<F>, SelectError>
+  where
+    F: FlavorNew,
+  {
+    self
+      .try_attach_stream(cap, DEFAULT_WEIGHT_NZ)
+      .map(AsyncTx::from_shared)
+  }
+
+  /// Creates and attaches a new bounded stream sender with `DEFAULT_WEIGHT`.
+  ///
+  /// # Panics
+  ///
+  /// Panics if more than [`SLOT_CAP`] streams are attached; prefer [`Self::try_bounded_tx`].
   #[inline]
   pub fn bounded_tx(&mut self, cap: usize) -> MTx<F>
   where
@@ -126,11 +185,20 @@ impl<F: FlavorSelect> Multiplex<F> {
   }
 
   /// Creates and attaches a new stream sender configured with per-turn drain weight `weight`.
+  ///
+  /// # Panics
+  ///
+  /// Panics if more than [`SLOT_CAP`] streams are attached; prefer [`Self::try_bounded_tx_with_weight`].
   pub fn bounded_tx_with_weight(&mut self, cap: usize, weight: NonZeroUsize) -> MTx<F>
   where
     F: FlavorNew + FlavorMp,
   {
-    MTx::from_shared(self.attach_stream(cap, weight))
+    let slot_idx = self.chan_li.len();
+    assert!(
+      SelState::check_slot(slot_idx).is_ok(),
+      "Multiplex supports at most {SLOT_CAP} streams"
+    );
+    MTx::from_shared(self.attach_stream_unchecked(slot_idx, cap, weight))
   }
 
   /// Creates and attaches a new exclusive async bounded stream sender with `DEFAULT_WEIGHT`.
@@ -138,12 +206,21 @@ impl<F: FlavorSelect> Multiplex<F> {
   /// Unlike [`Self::bounded_tx`], this does not require `FlavorMp`, enabling
   /// `Mux<spsc::Ring<T>>` fan-in where each producer pair owns a dedicated
   /// CAS-free ring with async full-ring backpressure.
+  ///
+  /// # Panics
+  ///
+  /// Panics if more than [`SLOT_CAP`] streams are attached; prefer [`Self::try_bounded_async_tx`].
   #[inline]
   pub fn bounded_async_tx(&mut self, cap: usize) -> AsyncTx<F>
   where
     F: FlavorNew,
   {
-    AsyncTx::from_shared(self.attach_stream(cap, DEFAULT_WEIGHT_NZ))
+    let slot_idx = self.chan_li.len();
+    assert!(
+      SelState::check_slot(slot_idx).is_ok(),
+      "Multiplex supports at most {SLOT_CAP} streams"
+    );
+    AsyncTx::from_shared(self.attach_stream_unchecked(slot_idx, cap, DEFAULT_WEIGHT_NZ))
   }
 
   /// Probes `chan_li[idx]` without touching producer-owned counts on a miss.
@@ -282,7 +359,7 @@ impl<F: FlavorSelect> Multiplex<F> {
         continue;
       }
       if !ch.shared.inner.queue().is_empty() || ch.shared.is_rx_closed() {
-        self.state.notify(idx);
+        self.state.set_bit(idx);
         return true;
       }
     }

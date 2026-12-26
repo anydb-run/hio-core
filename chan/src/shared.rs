@@ -2,7 +2,8 @@
 
 use core::{
   hint::spin_loop,
-  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  mem::size_of,
+  sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 use std::{
   sync::Arc,
@@ -12,7 +13,7 @@ use std::{
 
 use hio_queue::{BackoffCfg, CachePad, RawQueue, backoff::active_cfg, barrier};
 
-use crate::{flavor::Flavor, wait::WaitReg};
+use crate::{bit_lock, flavor::Flavor, mpmc, spsc, wait::WaitReg};
 
 /// Deadline `dur` after `now`, clamped to the representable far future.
 ///
@@ -165,6 +166,9 @@ struct EndCnt {
   tx: AtomicUsize,
   rx: AtomicUsize,
   same_core: AtomicBool,
+  /// Serializes close-time queue drains once `rx == 0` so single-consumer queues
+  /// keep exclusive consumer access across `dec_rx` and racing producers.
+  drain_lock: AtomicU8,
   /// Backoff depths captured at channel construction, so a blocking wait never
   /// re-reads the process-wide configuration word on every wake round.
   cfg: BackoffCfg,
@@ -211,6 +215,7 @@ impl<F: Flavor> ChanShared<F> {
         tx: AtomicUsize::new(1),
         rx: AtomicUsize::new(1),
         same_core: AtomicBool::new(false),
+        drain_lock: AtomicU8::new(0),
         cfg: active_cfg(),
       }),
     })
@@ -245,6 +250,7 @@ impl<F: Flavor> ChanShared<F> {
         tx: AtomicUsize::new(1),
         rx: AtomicUsize::new(1),
         same_core: AtomicBool::new(true),
+        drain_lock: AtomicU8::new(0),
         cfg: active_cfg(),
       }),
     })
@@ -270,8 +276,50 @@ impl<F: Flavor> ChanShared<F> {
   #[inline]
   pub(crate) fn dec_rx(&self) {
     if self.end_cnt.rx.fetch_sub(1, Ordering::AcqRel) == 1 {
-      self.tx_wait.close();
+      self.close_rx_and_drain();
     }
+  }
+
+  /// Wakes blocked senders and drains all committed items once the last receiver drops.
+  #[cold]
+  #[inline(never)]
+  fn close_rx_and_drain(&self) {
+    self.tx_wait.close();
+    if !self.is_local() {
+      // Dekker StoreLoad edge pairing with producers' `on_send` wake probe
+      // before `is_tx_closed_post_publish`.
+      barrier::heavy_barrier();
+    }
+    self.drain_after_close();
+  }
+
+  /// Exclusively drains all committed items after every receiver has dropped.
+  #[cold]
+  #[inline(never)]
+  fn drain_after_close(&self) {
+    struct DrainGuard<'a>(&'a AtomicU8);
+    impl Drop for DrainGuard<'_> {
+      #[inline]
+      fn drop(&mut self) {
+        bit_lock::unlock_store(self.0, 1, 0);
+      }
+    }
+
+    let _ = bit_lock::lock_bit(&self.end_cnt.drain_lock, 1);
+    let _guard = DrainGuard(&self.end_cnt.drain_lock);
+    // SAFETY: `end_cnt.rx == 0` ensures all receiver handles dropped (and no
+    // `WeakRx` can upgrade), while `drain_lock` serializes concurrent producers
+    // entering this cold path so single-consumer queues have at most one active
+    // consumer at a time with happens-before from the final receiver drop.
+    while unsafe { self.inner.queue().try_pop() }.is_some() {}
+  }
+
+  /// Post-publish receiver-close probe ordered after `on_send` on all targets.
+  #[inline]
+  fn is_tx_closed_post_publish(&self) -> bool {
+    // `SeqCst` load is free on x86_64/non-RCPC ARM64 and prevents `LDAPR` from
+    // reordering ahead of the queue's `STLR` publish on ARMv8.3 `+rcpc`.
+    self.end_cnt.rx.load(Ordering::SeqCst) == 0
   }
 
   #[inline]
@@ -407,6 +455,50 @@ impl<F: Flavor> ChanShared<F> {
     }
   }
 
+  /// Signals any blocked, async, or selected receiver after an enqueue, then
+  /// drains the queue if the last receiver closed concurrently.
+  #[inline]
+  pub(crate) fn on_send_published(&self) {
+    self.on_send();
+    if !F::RxReg::TRACK_WAITER && !self.is_local() {
+      barrier::light_barrier();
+    }
+    if self.is_tx_closed_post_publish() {
+      self.drain_after_close();
+    }
+  }
+
+  /// Signals up to `cnt` receivers after a batch enqueue, then drains if the
+  /// last receiver closed concurrently.
+  #[inline]
+  pub(crate) fn on_send_n_published(&self, cnt: usize) {
+    self.on_send_n(cnt);
+    if cnt > 0 {
+      if !F::RxReg::TRACK_WAITER && !self.is_local() {
+        barrier::light_barrier();
+      }
+      if self.is_tx_closed_post_publish() {
+        self.drain_after_close();
+      }
+    }
+  }
+
+  /// Forwards an unconsumed send wake baton to the next parked producer.
+  #[inline]
+  pub(crate) fn relay_send_baton(&self, was_woken: bool) {
+    if was_woken && F::TxReg::HAS_MULTI_WAITER && !self.is_full() {
+      self.tx_wait.wake_one();
+    }
+  }
+
+  /// Forwards an unconsumed receive wake baton to the next parked consumer.
+  #[inline]
+  pub(crate) fn relay_recv_baton(&self, was_woken: bool) {
+    if was_woken && F::RxReg::HAS_MULTI_WAITER && !self.is_empty() {
+      self.rx_wait.wake_one();
+    }
+  }
+
   /// Signals any blocked or async sender after a dequeue publishes free space.
   ///
   /// Same publish/probe pairing as [`Self::on_send`], asymmetric or SC by mode.
@@ -509,3 +601,6 @@ impl<F: Flavor> ChanShared<F> {
     self.inner.queue().is_full()
   }
 }
+
+const _: () = assert!(size_of::<ChanShared<mpmc::Null>>() <= 512);
+const _: () = assert!(size_of::<ChanShared<spsc::Ring<u8>>>() <= 1024);

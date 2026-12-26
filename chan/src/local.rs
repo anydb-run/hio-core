@@ -91,49 +91,9 @@ impl<F: Flavor> LocalTx<F> {
   pub fn try_send_batch<I: IntoIterator<Item = F::Item>>(&self, item_li: I) -> usize {
     self.inner.try_send_batch(item_li)
   }
-
-  /// Number of buffered items.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.inner.len()
-  }
-
-  /// Logical queue capacity, or `None` for unbounded flavors.
-  #[inline]
-  pub fn cap(&self) -> Option<usize> {
-    self.inner.cap()
-  }
-
-  /// Returns `true` when the queue is empty.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.inner.is_empty()
-  }
-
-  /// Returns `true` when the bounded queue is full.
-  #[inline]
-  pub fn is_full(&self) -> bool {
-    self.inner.is_full()
-  }
-
-  /// Returns `true` once every receiver dropped.
-  #[inline]
-  pub fn is_closed(&self) -> bool {
-    self.inner.is_closed()
-  }
-
-  /// Current active sender handle count.
-  #[inline]
-  pub fn tx_cnt(&self) -> usize {
-    self.inner.tx_cnt()
-  }
-
-  /// Current active receiver handle count.
-  #[inline]
-  pub fn rx_cnt(&self) -> usize {
-    self.inner.rx_cnt()
-  }
 }
+
+impl_local_accessor!(LocalTx, "Returns `true` once every receiver dropped.");
 
 /// Clones a same-thread multi-producer sender onto the same thread.
 ///
@@ -208,49 +168,9 @@ impl<F: Flavor> LocalRx<F> {
   pub fn try_recv_batch(&self, out_li: &mut Vec<F::Item>, max_cnt: usize) -> usize {
     self.inner.try_recv_batch(out_li, max_cnt)
   }
-
-  /// Number of buffered items.
-  #[inline]
-  pub fn len(&self) -> usize {
-    self.inner.len()
-  }
-
-  /// Logical queue capacity, or `None` for unbounded flavors.
-  #[inline]
-  pub fn cap(&self) -> Option<usize> {
-    self.inner.cap()
-  }
-
-  /// Returns `true` when the queue is empty.
-  #[inline]
-  pub fn is_empty(&self) -> bool {
-    self.inner.is_empty()
-  }
-
-  /// Returns `true` when the bounded queue is full.
-  #[inline]
-  pub fn is_full(&self) -> bool {
-    self.inner.is_full()
-  }
-
-  /// Returns `true` once every sender dropped.
-  #[inline]
-  pub fn is_closed(&self) -> bool {
-    self.inner.is_closed()
-  }
-
-  /// Current active sender handle count.
-  #[inline]
-  pub fn tx_cnt(&self) -> usize {
-    self.inner.tx_cnt()
-  }
-
-  /// Current active receiver handle count.
-  #[inline]
-  pub fn rx_cnt(&self) -> usize {
-    self.inner.rx_cnt()
-  }
 }
+
+impl_local_accessor!(LocalRx, "Returns `true` once every sender dropped.");
 
 /// Stack-pinned cancellation-safe local receive future (`!Send`).
 #[must_use = "futures do nothing unless polled"]

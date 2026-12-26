@@ -1,54 +1,127 @@
-//! Single-waiter registry edge tests.
+//! Single-waiter registry behavioral edge tests.
 
-use core::task::Waker;
-use std::sync::Arc;
+#![expect(
+  clippy::disallowed_methods,
+  reason = "cross-round futex interference test spawns a racing waker thread"
+)]
+use core::{
+  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+  task::{Context, Poll, Waker},
+  time::Duration,
+};
+use std::{pin::pin, sync::Arc, task::Wake, thread};
 
 use hio_chan::{
-  sel_state::{SelHandle, SelState},
+  Select, SelectMode, mpsc,
   wait::{BlockNode, SingleWait, WaitReg},
 };
 
-/// A blocking registration must clear the async wake token, otherwise the
-/// lockless `fast == SW_FUTEX` path stays off for the rest of the channel.
+struct CountWaker(AtomicUsize);
+
+impl Wake for CountWaker {
+  fn wake(self: Arc<Self>) {
+    self.0.fetch_add(1, Ordering::Relaxed);
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    self.0.fetch_add(1, Ordering::Relaxed);
+  }
+}
+
+/// After an async registration is woken and cancelled, a subsequent blocking
+/// registration must become visible to `has_waiter`, receive `wake_one`, and
+/// report completion via `finish_blocking`.
 #[test]
-fn blocking_registration_clears_stale_async_token() {
+fn blocking_registration_works_cleanly_after_async_wake() {
   let reg = SingleWait::new();
   // SAFETY: `BlockNode` stays on this stack frame until the test returns.
   unsafe {
     assert!(reg.reg_async(&(), Waker::noop()));
+    assert!(reg.has_waiter());
     assert!(reg.wake_one().is_some());
-    let _ = reg.cancel_async(&());
+    assert!(reg.cancel_async(&()));
+    assert!(!reg.has_waiter());
+
     let block = BlockNode::new();
     assert!(reg.reg_blocking(&block));
-    assert_eq!(
-      reg.__state_byte(),
-      SingleWait::__SW_FUTEX,
-      "the stale SW_WOKEN_BIT must not survive a blocking registration"
-    );
-    assert_eq!(reg.wake_one(), Some(false));
-    assert_eq!(reg.__state_byte(), SingleWait::__SW_EMPTY);
+    assert!(reg.has_waiter());
+    let _ = reg.wake_one();
+    assert!(!reg.has_waiter());
+    assert!(reg.finish_blocking(&block));
   }
 }
 
-/// A wake that lands between `arm_all(true)` and the selector publishing its
-/// wait kind must not clear the channel-side selector bit.
+/// A wake landing during the selector arm window must still deliver readiness
+/// to `select_async` without losing the wakeup.
 #[test]
-fn arm_window_wake_keeps_the_selector_bit() {
-  let reg = SingleWait::new();
-  let state = SelState::new();
-  assert!(reg.add_sel(SelHandle::__new(Arc::clone(&state), 0)));
-  state.set_armed(true);
-  reg.arm_sel();
-  assert!(!state.is_armed(), "the wait kind must still be unpublished");
-  assert!(reg.has_waiter(), "arming must publish the selector bit");
+fn arm_window_wake_preserves_selector_readiness() {
+  let (tx, rx) = mpsc::bounded_block::<u64>(4);
+  let mut sel = Select::new(SelectMode::Rr);
+  let slot = sel.add(&rx).expect("add");
+  let wake_cnt = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&wake_cnt));
+  let mut cx = Context::from_waker(&waker);
 
+  let mut fut = pin!(sel.select_async());
+  assert!(fut.as_mut().poll(&mut cx).is_pending());
+  tx.try_send(42).expect("send after arm");
+  assert_eq!(wake_cnt.0.load(Ordering::Relaxed), 1);
+
+  match fut.as_mut().poll(&mut cx) {
+    Poll::Ready(Ok(tok)) => {
+      assert_eq!(tok.slot_idx(), slot);
+      assert_eq!(tok.recv(&rx), 42);
+    }
+    other => panic!("selector missed arm-window wake: {}", other.is_ready()),
+  }
+}
+
+/// Rapid blocking timeout/re-park rounds racing with `wake_one` must never
+/// allow a previous round's wake to corrupt or skip a later round's futex sleep.
+#[test]
+fn single_wait_blocking_rounds_do_not_interfere_with_futex_wake() {
+  let reg = Arc::new(SingleWait::new());
+  let stop = Arc::new(AtomicBool::new(false));
+  let rounds = if cfg!(miri) { 30usize } else { 2_000usize };
+
+  let reg_waker = Arc::clone(&reg);
+  let stop_waker = Arc::clone(&stop);
+  let waker = thread::spawn(move || {
+    while !stop_waker.load(Ordering::Acquire) {
+      let _ = reg_waker.wake_one();
+      thread::yield_now();
+    }
+  });
+
+  let node = BlockNode::new();
+  for _ in 0..rounds {
+    // SAFETY: `node` stays pinned on this frame across register, park, and finish.
+    unsafe {
+      assert!(reg.reg_blocking(&node));
+      reg.park_blocking(&node, Some(Duration::from_micros(50)));
+      let _ = reg.finish_blocking(&node);
+    }
+  }
+  stop.store(true, Ordering::Release);
+  waker.join().expect("waker");
+
+  // Verify the registry remains healthy and blocks until explicitly woken.
+  let reg2 = Arc::clone(&reg);
+  let armed = Arc::new(AtomicBool::new(false));
+  let armed2 = Arc::clone(&armed);
+  let waiter = thread::spawn(move || {
+    let node = BlockNode::new();
+    // SAFETY: `node` stays pinned on this frame.
+    unsafe {
+      assert!(reg2.reg_blocking(&node));
+      armed2.store(true, Ordering::Release);
+      reg2.park_blocking(&node, Some(Duration::from_secs(5)));
+      assert!(reg2.finish_blocking(&node));
+    }
+  });
+  while !armed.load(Ordering::Acquire) {
+    thread::yield_now();
+  }
   let _ = reg.wake_one();
-  assert!(
-    reg.has_waiter(),
-    "a wake inside the arm window must not clear the selector bit"
-  );
-
-  state.set_armed(false);
-  reg.disarm_sel();
-  assert!(!reg.has_waiter(), "disarming must clear the selector bit");
+  waiter.join().expect("waiter");
 }

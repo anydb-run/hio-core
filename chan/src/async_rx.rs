@@ -29,6 +29,22 @@ use crate::{
   ui_wake::{ChanUiGate, UiWakeHook},
 };
 
+/// Unlinks a finished receive registration, forwarding a baton it still holds.
+///
+/// # Safety
+///
+/// `node` must stay pinned until `cancel_async` returns.
+#[inline]
+unsafe fn cancel_recv<F: Flavor>(
+  shared: &ChanShared<F>,
+  node: &<F::RxReg as WaitReg>::AsyncNode,
+) -> bool {
+  // SAFETY: forwarded from this function's contract.
+  let was_woken = unsafe { shared.rx_wait.cancel_async(node) };
+  shared.relay_recv_baton(was_woken);
+  was_woken
+}
+
 /// Stack-pinned cancellation-safe future returned by async recv calls.
 #[must_use = "futures do nothing unless polled"]
 pub struct RecvFut<'a, F: Flavor> {
@@ -58,29 +74,38 @@ impl<'a, F: Flavor> RecvFut<'a, F> {
 }
 
 impl<'a, F: Flavor> RecvFut<'a, F> {
+  /// Unlinks any active wait registration, relaying an unconsumed wake baton.
+  #[inline]
+  fn unlink_wait(&mut self) {
+    if self.registered {
+      // SAFETY: `self.registered` implies `self.node_init` and `self.node` stays pinned.
+      let _ = unsafe { cancel_recv(self.shared, self.node.assume_init_ref()) };
+      self.registered = false;
+    }
+  }
+
   /// Unlinks any registration, resets the UI gate and reports the delivered item.
   #[inline]
   fn deliver(&mut self, val: F::Item) -> Poll<Result<F::Item, RecvErr>> {
-    if self.registered {
-      // SAFETY: `self.registered` implies `self.node_init` and `self.node` stays pinned.
-      let was_woken = unsafe {
-        self
-          .shared
-          .rx_wait
-          .cancel_async(self.node.assume_init_ref())
-      };
-      self.registered = false;
-      if F::RxReg::HAS_MULTI_WAITER && was_woken && !self.shared.inner.queue().is_empty() {
-        // Forward the baton: a peer task was woken for a slot this receiver
-        // consumed, and more items are already queued.
-        self.shared.rx_wait.wake_one();
-      }
-    }
+    self.unlink_wait();
     #[cfg(feature = "rt")]
     self.shared.rx_wait.reset_ui();
     self.completed = true;
     self.shared.on_recv();
     Poll::Ready(Ok(val))
+  }
+
+  /// Unlinks any registration and drains the final item after observing channel close.
+  #[cold]
+  #[inline(never)]
+  fn finish_closed(&mut self) -> Poll<Result<F::Item, RecvErr>> {
+    self.unlink_wait();
+    // SAFETY: the channel handle owns the consumer endpoint for this flavor.
+    if let Some(val) = unsafe { self.shared.inner.queue().try_pop() } {
+      return self.deliver(val);
+    }
+    self.completed = true;
+    Poll::Ready(Err(RecvErr))
   }
 
   /// Fallback when the initial `try_pop` sees an empty queue.
@@ -96,22 +121,7 @@ impl<'a, F: Flavor> RecvFut<'a, F> {
     }
 
     if self.shared.is_rx_closed() {
-      if self.registered {
-        // SAFETY: `self.registered` implies `self.node_init` and `self.node` stays pinned.
-        let _ = unsafe {
-          self
-            .shared
-            .rx_wait
-            .cancel_async(self.node.assume_init_ref())
-        };
-        self.registered = false;
-      }
-      // SAFETY: the channel handle owns the consumer endpoint for this flavor.
-      if let Some(val) = unsafe { self.shared.inner.queue().try_pop() } {
-        return self.deliver(val);
-      }
-      self.completed = true;
-      return Poll::Ready(Err(RecvErr));
+      return self.finish_closed();
     }
 
     let node_ref = if self.node_init {
@@ -124,12 +134,7 @@ impl<'a, F: Flavor> RecvFut<'a, F> {
     // SAFETY: `node_ref` remains pinned until `cancel_async` in `Drop` or completion.
     if !unsafe { self.shared.rx_wait.reg_async_edge(node_ref, cx.waker()) } {
       self.registered = false;
-      // SAFETY: the channel handle owns the consumer endpoint for this flavor.
-      if let Some(val) = unsafe { self.shared.inner.queue().try_pop() } {
-        return self.deliver(val);
-      }
-      self.completed = true;
-      return Poll::Ready(Err(RecvErr));
+      return self.finish_closed();
     }
     self.registered = true;
 
@@ -139,15 +144,7 @@ impl<'a, F: Flavor> RecvFut<'a, F> {
     }
 
     if self.shared.is_rx_closed() {
-      // SAFETY: `node_ref` remains pinned.
-      let _ = unsafe { self.shared.rx_wait.cancel_async(node_ref) };
-      self.registered = false;
-      // SAFETY: the channel handle owns the consumer endpoint for this flavor.
-      if let Some(val) = unsafe { self.shared.inner.queue().try_pop() } {
-        return self.deliver(val);
-      }
-      self.completed = true;
-      return Poll::Ready(Err(RecvErr));
+      return self.finish_closed();
     }
 
     Poll::Pending
@@ -181,21 +178,7 @@ impl<F: Flavor> Future for RecvFut<'_, F> {
 
 impl<F: Flavor> Drop for RecvFut<'_, F> {
   fn drop(&mut self) {
-    if self.registered {
-      // SAFETY: `self.registered` implies `self.node_init`, and `self.node` stays pinned until unlinked.
-      let was_woken = unsafe {
-        self
-          .shared
-          .rx_wait
-          .cancel_async(self.node.assume_init_ref())
-      };
-      self.registered = false;
-      // `registered` is only true before completion: every branch that sets
-      // `completed` clears `registered` first, so `completed` is false here.
-      if was_woken && !self.shared.is_empty() {
-        self.shared.rx_wait.wake_one();
-      }
-    }
+    self.unlink_wait();
     if self.node_init {
       self.node_init = false;
       // SAFETY: `node_init` was true and any link in `rx_wait` was unlinked above.
@@ -273,13 +256,6 @@ macro_rules! impl_async_rx {
       #[inline]
       pub fn try_recv_batch(&self, out_li: &mut Vec<F::Item>, max_cnt: usize) -> usize {
         recv_batch_shared(&self.shared, out_li, max_cnt)
-      }
-
-      /// Reports whether the channel has detected same-core wake locality.
-      #[doc(hidden)]
-      #[inline]
-      pub fn __is_same_core(&self) -> bool {
-        self.shared.is_same_core()
       }
     }
 

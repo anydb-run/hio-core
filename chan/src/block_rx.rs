@@ -17,7 +17,7 @@ use crate::{
   error::{RecvErr, RecvTimeoutErr, TryRecvErr},
   flavor::{Flavor, FlavorMc},
   shared::{ChanShared, deadline_after, yield_window},
-  wait::{BlockNode, WaitReg},
+  wait::WaitReg,
 };
 
 /// Re-probes the queue once after the sender count reached zero.
@@ -77,7 +77,7 @@ fn recv_slow<F: Flavor>(
     return Err(RecvTimeoutErr::Timeout);
   }
 
-  let mut node_slot: Option<BlockNode> = None;
+  let mut node_slot: Option<<F::RxReg as WaitReg>::BlockSlot> = None;
   // Capture the channel's construction-time config once: the wake rounds below
   // must not re-read the process-wide configuration word each time.
   let base_cfg = shared.backoff_cfg();
@@ -117,13 +117,9 @@ fn recv_slow<F: Flavor>(
     {
       return Err(RecvTimeoutErr::Timeout);
     }
-    let node_ref: Option<&BlockNode> = if F::RxReg::NEEDS_NODE {
-      Some(&*node_slot.get_or_insert_with(BlockNode::new))
-    } else {
-      None
-    };
-    // SAFETY: `node_slot` stays pinned on this frame until `finish_blocking_opt` returns.
-    if !unsafe { shared.rx_wait.reg_blocking_opt(node_ref) } {
+    let node_ref = node_slot.get_or_insert_with(F::RxReg::new_block_slot);
+    // SAFETY: `node_slot` stays pinned on this frame until `finish_blocking_slot` returns.
+    if !unsafe { shared.rx_wait.reg_blocking_slot(node_ref) } {
       // SAFETY: the channel handle owns the consumer endpoint for this flavor.
       if let Some(val) = unsafe { shared.inner.queue().try_pop() } {
         shared.on_recv();
@@ -140,14 +136,14 @@ fn recv_slow<F: Flavor>(
     // SAFETY: the channel handle owns the consumer endpoint for this flavor.
     if let Some(val) = unsafe { shared.inner.queue().try_pop_final() } {
       // SAFETY: `node_ref` is still pinned on this frame.
-      let was_woken = unsafe { shared.rx_wait.finish_blocking_opt(node_ref) };
-      relay_recv_baton(shared, was_woken);
+      let was_woken = unsafe { shared.rx_wait.finish_blocking_slot(node_ref) };
+      shared.relay_recv_baton(was_woken);
       shared.on_recv();
       return Ok(val);
     }
     if shared.is_rx_closed() {
       // SAFETY: `node_ref` is still pinned on this frame.
-      let _ = unsafe { shared.rx_wait.finish_blocking_opt(node_ref) };
+      let _ = unsafe { shared.rx_wait.finish_blocking_slot(node_ref) };
       return pop_after_close(shared).map_err(|_| RecvTimeoutErr::Closed);
     }
 
@@ -158,16 +154,14 @@ fn recv_slow<F: Flavor>(
         if now >= dl {
           // Unlinks the slot cleanly and forwards the baton if woken just before the deadline.
           // SAFETY: `node_ref` is still pinned on this frame.
-          let was_woken = unsafe { shared.rx_wait.finish_blocking_opt(node_ref) };
+          let was_woken = unsafe { shared.rx_wait.finish_blocking_slot(node_ref) };
           // SAFETY: the channel handle owns the consumer endpoint for this flavor.
           if let Some(val) = unsafe { shared.inner.queue().try_pop_final() } {
-            relay_recv_baton(shared, was_woken);
+            shared.relay_recv_baton(was_woken);
             shared.on_recv();
             return Ok(val);
           }
-          if was_woken {
-            shared.rx_wait.wake_one();
-          }
+          shared.relay_recv_baton(was_woken);
           return Err(RecvTimeoutErr::Timeout);
         }
         Some(dl - now)
@@ -175,12 +169,12 @@ fn recv_slow<F: Flavor>(
     };
 
     // SAFETY: `node_ref` stays pinned across the park and the finish below.
-    unsafe { shared.rx_wait.park_blocking_opt(node_ref, rem) };
+    unsafe { shared.rx_wait.park_blocking_slot(node_ref, rem) };
     // SAFETY: `node_ref` is still pinned on this frame.
-    let was_woken = unsafe { shared.rx_wait.finish_blocking_opt(node_ref) };
+    let was_woken = unsafe { shared.rx_wait.finish_blocking_slot(node_ref) };
     // SAFETY: the channel handle owns the consumer endpoint for this flavor.
     if let Some(val) = unsafe { shared.inner.queue().try_pop_final() } {
-      relay_recv_baton(shared, was_woken);
+      shared.relay_recv_baton(was_woken);
       shared.on_recv();
       return Ok(val);
     }
@@ -190,25 +184,9 @@ fn recv_slow<F: Flavor>(
     if let Some(dl) = deadline
       && Instant::now() >= dl
     {
-      if was_woken {
-        shared.rx_wait.wake_one();
-      }
+      shared.relay_recv_baton(was_woken);
       return Err(RecvTimeoutErr::Timeout);
     }
-  }
-}
-
-/// Forwards the receive baton after a woken receiver consumes one item.
-///
-/// [`WaitReg::wake_many`] caps one batch wake at `WAKE_FANOUT_MAX` peers and
-/// relies on each woken peer to relay the baton on its next miss. A woken
-/// `MRx` that pops an item while the queue still holds more must therefore
-/// wake the next parked peer, or items beyond the fan-out cap stay stranded
-/// behind receivers that were never woken.
-#[inline]
-fn relay_recv_baton<F: Flavor>(shared: &ChanShared<F>, was_woken: bool) {
-  if was_woken && F::RxReg::HAS_MULTI_WAITER && !shared.inner.queue().is_empty() {
-    shared.rx_wait.wake_one();
   }
 }
 
@@ -278,13 +256,6 @@ macro_rules! impl_block_rx {
       #[inline]
       pub fn recv_timeout(&self, dur: Duration) -> Result<F::Item, RecvTimeoutErr> {
         recv_shared(&self.shared, Some(deadline_after(Instant::now(), dur)))
-      }
-
-      /// Reports whether the channel has detected same-core wake locality.
-      #[doc(hidden)]
-      #[inline]
-      pub fn __is_same_core(&self) -> bool {
-        self.shared.is_same_core()
       }
 
       /// Pops up to `max_cnt` available items without blocking into `out_li`; returns count popped.

@@ -74,6 +74,35 @@ pub trait WaitReg: Send + Sync + Default {
   /// `node` must be the one passed to [`Self::reg_blocking`] and stay pinned.
   unsafe fn finish_blocking(&self, node: &BlockNode) -> bool;
 
+  /// Stack-pinned blocking wait slot needed while a blocking waiter is queued.
+  type BlockSlot: Send;
+
+  /// Builds a blocking wait slot for slow-path registration.
+  fn new_block_slot() -> Self::BlockSlot;
+
+  /// Registers the calling thread on `slot` as a blocking waiter.
+  ///
+  /// Returns `false` once the registry is closed.
+  ///
+  /// # Safety
+  ///
+  /// `slot` must stay pinned until [`Self::finish_blocking_slot`] returns.
+  unsafe fn reg_blocking_slot(&self, slot: &Self::BlockSlot) -> bool;
+
+  /// Parks until a wake token is handed over or `timeout` elapses.
+  ///
+  /// # Safety
+  ///
+  /// `slot` must stay pinned until [`Self::finish_blocking_slot`] returns.
+  unsafe fn park_blocking_slot(&self, slot: &Self::BlockSlot, timeout: Option<Duration>);
+
+  /// Releases the blocking registration, `true` when a wake token must be passed on.
+  ///
+  /// # Safety
+  ///
+  /// `slot` must be the one passed to [`Self::reg_blocking_slot`] and stay pinned.
+  unsafe fn finish_blocking_slot(&self, slot: &Self::BlockSlot) -> bool;
+
   /// Whether this registry tracks waiters (`false` for `DummyWait` unbounded TX ends).
   const TRACK_WAITER: bool;
 
@@ -81,58 +110,6 @@ pub trait WaitReg: Send + Sync + Default {
   ///
   /// Single-waiter ends skip post-wake queue emptiness/fullness probes on baton handoff.
   const HAS_MULTI_WAITER: bool;
-
-  /// Whether blocking wait registration consumes a stack-pinned [`BlockNode`].
-  ///
-  /// `SingleWait` and `DummyWait` track state in-place, so slow-path
-  /// callers skip `BlockNode::new()` (`thread::current()` clone/drop).
-  const NEEDS_NODE: bool = true;
-
-  /// Blocking registration allowing node omission when `!Self::NEEDS_NODE`.
-  ///
-  /// # Safety
-  ///
-  /// `node` must be `Some` whenever `Self::NEEDS_NODE` is true, and must stay
-  /// pinned until [`Self::finish_blocking_opt`] returns.
-  #[inline]
-  unsafe fn reg_blocking_opt(&self, node: Option<&BlockNode>) -> bool {
-    let Some(node) = node else {
-      debug_assert!(false, "blocking node required");
-      return false;
-    };
-    // SAFETY: forwarded from contract (`None` only when `!Self::NEEDS_NODE`).
-    unsafe { self.reg_blocking(node) }
-  }
-
-  /// Blocking park allowing node omission when `!Self::NEEDS_NODE`.
-  ///
-  /// # Safety
-  ///
-  /// Matches [`Self::reg_blocking_opt`] contract.
-  #[inline]
-  unsafe fn park_blocking_opt(&self, node: Option<&BlockNode>, timeout: Option<Duration>) {
-    let Some(node) = node else {
-      debug_assert!(false, "blocking node required");
-      return;
-    };
-    // SAFETY: forwarded from contract.
-    unsafe { self.park_blocking(node, timeout) }
-  }
-
-  /// Blocking cleanup allowing node omission when `!Self::NEEDS_NODE`.
-  ///
-  /// # Safety
-  ///
-  /// Matches [`Self::reg_blocking_opt`] contract.
-  #[inline]
-  unsafe fn finish_blocking_opt(&self, node: Option<&BlockNode>) -> bool {
-    let Some(node) = node else {
-      debug_assert!(false, "blocking node required");
-      return false;
-    };
-    // SAFETY: forwarded from contract.
-    unsafe { self.finish_blocking(node) }
-  }
 
   /// Whether this end uses the SC wake protocol (fixed at channel construction).
   ///

@@ -16,7 +16,7 @@ use crate::{
   error::{SendErr, SendTimeoutErr, TrySendErr},
   flavor::{Flavor, FlavorMp},
   shared::{ChanShared, deadline_after, yield_window},
-  wait::{BlockNode, WaitReg},
+  wait::WaitReg,
 };
 
 /// Outcome of one cap-1 yield-window probe on the send side.
@@ -43,7 +43,7 @@ pub(crate) fn try_send_shared<F: Flavor>(
   // SAFETY: the channel handle owns the producer endpoint for this flavor.
   match unsafe { shared.inner.queue().try_push_one(item) } {
     Ok(()) => {
-      shared.on_send();
+      shared.on_send_published();
       Ok(())
     }
     Err(v) => {
@@ -68,7 +68,7 @@ pub(crate) fn send_shared<F: Flavor>(
   // SAFETY: the channel handle owns the producer endpoint for this flavor.
   match unsafe { shared.inner.queue().try_push(item) } {
     Ok(()) => {
-      shared.on_send();
+      shared.on_send_published();
       return Ok(());
     }
     Err(v) => item = v,
@@ -99,7 +99,7 @@ fn send_slow<F: Flavor>(
   /// Extra yield steps added when slow senders bypass local pause spins.
   const WIDE_ROTATE_YIELD_EXTRA: u32 = 50;
 
-  let mut node_slot: Option<BlockNode> = None;
+  let mut node_slot: Option<<F::TxReg as WaitReg>::BlockSlot> = None;
   // Capture the channel's construction-time config once: the wake rounds below
   // must not re-read the process-wide configuration word each time.
   let base_cfg = shared.backoff_cfg();
@@ -136,7 +136,7 @@ fn send_slow<F: Flavor>(
       match unsafe { shared.inner.queue().try_push(item) } {
         Ok(()) => {
           // The spin budget succeeded; no time-based hook remains.
-          shared.on_send();
+          shared.on_send_published();
           return Ok(());
         }
         Err(v) => item = v,
@@ -149,7 +149,7 @@ fn send_slow<F: Flavor>(
       // SAFETY: the channel handle owns the producer endpoint for this flavor.
       match unsafe { shared.inner.queue().try_push(it) } {
         Ok(()) => {
-          shared.on_send();
+          shared.on_send_published();
           Ok(YieldHit::Sent)
         }
         Err(v) => Err(v),
@@ -164,13 +164,9 @@ fn send_slow<F: Flavor>(
     {
       return Err(SendTimeoutErr::Timeout(item));
     }
-    let node_ref: Option<&BlockNode> = if F::TxReg::NEEDS_NODE {
-      Some(&*node_slot.get_or_insert_with(BlockNode::new))
-    } else {
-      None
-    };
-    // SAFETY: `node_slot` stays pinned on this frame until `finish_blocking_opt` returns.
-    if !unsafe { shared.tx_wait.reg_blocking_opt(node_ref) } {
+    let node_ref = node_slot.get_or_insert_with(F::TxReg::new_block_slot);
+    // SAFETY: `node_slot` stays pinned on this frame until `finish_blocking_slot` returns.
+    if !unsafe { shared.tx_wait.reg_blocking_slot(node_ref) } {
       return Err(SendTimeoutErr::Closed(item));
     }
     // Close the Dekker edge: publish the registration, then flush every
@@ -181,7 +177,7 @@ fn send_slow<F: Flavor>(
 
     if shared.is_tx_closed() {
       // SAFETY: `node_ref` is still pinned on this frame.
-      let _ = unsafe { shared.tx_wait.finish_blocking_opt(node_ref) };
+      let _ = unsafe { shared.tx_wait.finish_blocking_slot(node_ref) };
       return Err(SendTimeoutErr::Closed(item));
     }
 
@@ -189,13 +185,9 @@ fn send_slow<F: Flavor>(
     match unsafe { shared.inner.queue().try_push(item) } {
       Ok(()) => {
         // SAFETY: `node_ref` is still pinned on this frame.
-        let was_woken = unsafe { shared.tx_wait.finish_blocking_opt(node_ref) };
-        if was_woken && F::TxReg::HAS_MULTI_WAITER && !shared.inner.queue().is_full() {
-          // A waker handed this sender the baton but the queue still has room:
-          // pass the wake on instead of letting it die here.
-          shared.tx_wait.wake_one();
-        }
-        shared.on_send();
+        let was_woken = unsafe { shared.tx_wait.finish_blocking_slot(node_ref) };
+        shared.relay_send_baton(was_woken);
+        shared.on_send_published();
         return Ok(());
       }
       Err(v) => item = v,
@@ -208,10 +200,8 @@ fn send_slow<F: Flavor>(
         if now >= dl {
           // Unlinks the slot and baton-passes if a wake raced right before the deadline.
           // SAFETY: `node_ref` is still pinned on this frame.
-          let was_woken = unsafe { shared.tx_wait.finish_blocking_opt(node_ref) };
-          if was_woken {
-            shared.tx_wait.wake_one();
-          }
+          let was_woken = unsafe { shared.tx_wait.finish_blocking_slot(node_ref) };
+          shared.relay_send_baton(was_woken);
           return Err(SendTimeoutErr::Timeout(item));
         }
         Some(dl - now)
@@ -219,19 +209,18 @@ fn send_slow<F: Flavor>(
     };
 
     // SAFETY: `node_ref` stays pinned across the park and the finish below.
-    unsafe { shared.tx_wait.park_blocking_opt(node_ref, rem) };
+    unsafe { shared.tx_wait.park_blocking_slot(node_ref, rem) };
     // SAFETY: `node_ref` is still pinned on this frame.
-    let was_woken = unsafe { shared.tx_wait.finish_blocking_opt(node_ref) };
+    let was_woken = unsafe { shared.tx_wait.finish_blocking_slot(node_ref) };
     if shared.is_tx_closed() {
+      shared.relay_send_baton(was_woken);
       return Err(SendTimeoutErr::Closed(item));
     }
     // SAFETY: the channel handle owns the producer endpoint for this flavor.
     match unsafe { shared.inner.queue().try_push(item) } {
       Ok(()) => {
-        if was_woken && F::TxReg::HAS_MULTI_WAITER && !shared.inner.queue().is_full() {
-          shared.tx_wait.wake_one();
-        }
-        shared.on_send();
+        shared.relay_send_baton(was_woken);
+        shared.on_send_published();
         return Ok(());
       }
       Err(v) => {
@@ -246,9 +235,7 @@ fn send_slow<F: Flavor>(
     if let Some(dl) = deadline
       && Instant::now() >= dl
     {
-      if was_woken {
-        shared.tx_wait.wake_one();
-      }
+      shared.relay_send_baton(was_woken);
       return Err(SendTimeoutErr::Timeout(item));
     }
   }
@@ -341,7 +328,7 @@ pub(crate) fn send_batch_shared<F: Flavor>(
   drop(guard);
   if sent > 0 {
     // Every queued item can satisfy one waiting receiver.
-    shared.on_send_n(sent);
+    shared.on_send_n_published(sent);
   }
   sent
 }
@@ -365,7 +352,7 @@ pub(crate) fn send_batch_iter<F: Flavor, I: IntoIterator<Item = F::Item>>(
     sent += 1;
   }
   if sent > 0 {
-    shared.on_send_n(sent);
+    shared.on_send_n_published(sent);
   }
   sent
 }

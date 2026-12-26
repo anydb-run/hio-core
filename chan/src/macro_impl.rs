@@ -4,6 +4,53 @@
 //! `Arc` clone/drop refcount bookkeeping, and the same weak-handle upgrade. The
 //! macros below keep those contracts in one place so a change lands once.
 
+/// Emits the seven queue-statistics accessors delegated to `self.$field`.
+macro_rules! impl_stat_accessors {
+  ($field:ident, $closed:ident, $closed_doc:literal) => {
+    /// Number of items currently buffered in the queue.
+    #[inline]
+    pub fn len(&self) -> usize {
+      self.$field.len()
+    }
+
+    /// Logical queue capacity, or `None` for unbounded flavors.
+    #[inline]
+    pub fn cap(&self) -> Option<usize> {
+      self.$field.cap()
+    }
+
+    /// Returns `true` when the queue currently holds zero items.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+      self.$field.is_empty()
+    }
+
+    /// Returns `true` when bounded capacity is currently full.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+      self.$field.is_full()
+    }
+
+    #[doc = $closed_doc]
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+      self.$field.$closed()
+    }
+
+    /// Current active sender handle count.
+    #[inline]
+    pub fn tx_cnt(&self) -> usize {
+      self.$field.tx_cnt()
+    }
+
+    /// Current active receiver handle count.
+    #[inline]
+    pub fn rx_cnt(&self) -> usize {
+      self.$field.rx_cnt()
+    }
+  };
+}
+
 /// Emits the queue-statistics accessors shared by every endpoint handle.
 ///
 /// `$closed` selects the close probe (`is_tx_closed` for senders,
@@ -21,47 +68,16 @@ macro_rules! impl_endpoint_accessor {
         register_shared_reclaim(&self.shared)
       }
 
-      /// Number of items currently buffered in the queue.
-      #[inline]
-      pub fn len(&self) -> usize {
-        self.shared.len()
-      }
+      impl_stat_accessors!(shared, $closed, $closed_doc);
+    }
+  };
+}
 
-      /// Logical queue capacity, or `None` for unbounded flavors.
-      #[inline]
-      pub fn cap(&self) -> Option<usize> {
-        self.shared.cap()
-      }
-
-      /// Returns `true` when the queue currently holds zero items.
-      #[inline]
-      pub fn is_empty(&self) -> bool {
-        self.shared.is_empty()
-      }
-
-      /// Returns `true` when bounded capacity is currently full.
-      #[inline]
-      pub fn is_full(&self) -> bool {
-        self.shared.is_full()
-      }
-
-      #[doc = $closed_doc]
-      #[inline]
-      pub fn is_closed(&self) -> bool {
-        self.shared.$closed()
-      }
-
-      /// Current active sender handle count.
-      #[inline]
-      pub fn tx_cnt(&self) -> usize {
-        self.shared.tx_cnt()
-      }
-
-      /// Current active receiver handle count.
-      #[inline]
-      pub fn rx_cnt(&self) -> usize {
-        self.shared.rx_cnt()
-      }
+/// Emits the queue-statistics accessors shared by `LocalTx` and `LocalRx`.
+macro_rules! impl_local_accessor {
+  ($ty:ident, $closed_doc:literal) => {
+    impl<F: Flavor> $ty<F> {
+      impl_stat_accessors!(inner, is_closed, $closed_doc);
     }
   };
 }

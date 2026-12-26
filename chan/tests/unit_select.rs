@@ -1,6 +1,7 @@
-//! Same-core wake-locality and bitmap tests for `Select`.
+//! Selector async parking, single-wake, and capacity tests for `Select` and `Multiplex`.
 
 use std::{
+  num::NonZeroUsize,
   pin::pin,
   sync::{
     Arc,
@@ -11,11 +12,7 @@ use std::{
 };
 
 use hio_chan::{
-  Select, SelectMode,
-  error::SelectError,
-  mpmc, mpsc,
-  sel_state::{SLOT_CAP, SelState},
-  spsc,
+  Multiplex, Select, SelectMode, error::SelectError, mpmc, mpsc, sel_state::SLOT_CAP, spsc,
 };
 
 struct CountWaker(AtomicUsize);
@@ -30,110 +27,56 @@ impl Wake for CountWaker {
   }
 }
 
-/// A selector wake reports the thread that armed the wait, not the thread
-/// that happens to run the producer.
 #[test]
-fn select_wake_reports_same_core() {
+fn select_wake_reports_same_thread_readiness() {
   let (tx, rx) = mpsc::bounded_block::<u64>(4);
   let mut sel = Select::new(SelectMode::Rr);
   let slot = sel.add(&rx).expect("add");
-  {
-    let mut fut = pin!(sel.select_async());
-    let wake_cnt = Arc::new(CountWaker(AtomicUsize::new(0)));
-    let waker = Waker::from(Arc::clone(&wake_cnt));
-    let mut cx = Context::from_waker(&waker);
-    let mut parked = false;
-    for _ in 0..4 {
-      let before = wake_cnt.0.load(Ordering::Relaxed);
-      assert!(
-        fut.as_mut().poll(&mut cx).is_pending(),
-        "an empty selector must stay pending"
-      );
-      if wake_cnt.0.load(Ordering::Relaxed) == before {
-        parked = true;
-        break;
-      }
-    }
-    assert!(
-      parked,
-      "the selector must reach a parked arm without a pending self-wake"
-    );
-    tx.try_send(7).expect("send");
-    match fut.as_mut().poll(&mut cx) {
-      Poll::Ready(Ok(tok)) => {
-        assert_eq!(tok.slot_idx(), slot);
-        assert_eq!(tok.recv(&rx), 7);
-      }
-      other => panic!("selector did not become ready: {}", other.is_ready()),
-    }
-  }
+  let mut fut = pin!(sel.select_async());
+  let wake_cnt = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&wake_cnt));
+  let mut cx = Context::from_waker(&waker);
   assert!(
-    rx.__is_same_core(),
-    "a same-thread select wake must report a same-thread handoff"
+    fut.as_mut().poll(&mut cx).is_pending(),
+    "an empty selector must stay pending"
   );
+  assert_eq!(wake_cnt.0.load(Ordering::Relaxed), 0);
+  tx.try_send(7).expect("send");
+  assert_eq!(wake_cnt.0.load(Ordering::Relaxed), 1);
+  match fut.as_mut().poll(&mut cx) {
+    Poll::Ready(Ok(tok)) => {
+      assert_eq!(tok.slot_idx(), slot);
+      assert_eq!(tok.recv(&rx), 7);
+    }
+    other => panic!("selector did not become ready: {}", other.is_ready()),
+  }
 }
 
-/// Control: the hint exists and a same-thread peer can set it.
 #[test]
-fn plain_same_thread_park_wake_sets_the_hint() {
-  let (tx, rx) = mpsc::bounded_block::<u64>(1);
-  let mut arx = rx.into_async();
-  {
-    let mut fut = pin!(arx.recv());
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    assert!(fut.as_mut().poll(&mut cx).is_pending(), "must park");
-    tx.try_send(7).expect("send");
-    match fut.as_mut().poll(&mut cx) {
-      Poll::Ready(Ok(v)) => assert_eq!(v, 7),
-      other => panic!("recv did not become ready: {}", other.is_ready()),
-    }
-  }
-  assert!(
-    arx.__is_same_core(),
-    "a same-thread async wake must flip the hint on"
-  );
-}
-
-/// A producer on another thread must keep the conservative cross-core budget.
-#[test]
-fn select_wake_from_other_thread_reports_non_local() {
+fn select_wake_from_other_thread_delivers_item() {
   let (tx, rx) = mpsc::bounded_block::<u64>(4);
   let mut sel = Select::new(SelectMode::Rr);
   let slot = sel.add(&rx).expect("add");
-  {
-    let mut fut = pin!(sel.select_async());
-    let wake_cnt = Arc::new(CountWaker(AtomicUsize::new(0)));
-    let waker = Waker::from(Arc::clone(&wake_cnt));
-    let mut cx = Context::from_waker(&waker);
-    let mut parked = false;
-    for _ in 0..4 {
-      let before = wake_cnt.0.load(Ordering::Relaxed);
-      assert!(
-        fut.as_mut().poll(&mut cx).is_pending(),
-        "an empty selector must stay pending"
-      );
-      if wake_cnt.0.load(Ordering::Relaxed) == before {
-        parked = true;
-        break;
-      }
-    }
-    assert!(parked, "the selector must park before the producer runs");
-    thread::scope(|scope| {
-      scope.spawn(|| tx.try_send(7).expect("send"));
-    });
-    match fut.as_mut().poll(&mut cx) {
-      Poll::Ready(Ok(tok)) => {
-        assert_eq!(tok.slot_idx(), slot);
-        assert_eq!(tok.recv(&rx), 7);
-      }
-      other => panic!("selector did not become ready: {}", other.is_ready()),
-    }
-  }
+  let mut fut = pin!(sel.select_async());
+  let wake_cnt = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&wake_cnt));
+  let mut cx = Context::from_waker(&waker);
   assert!(
-    !rx.__is_same_core(),
-    "a cross-thread select wake must keep the cross-core hint off"
+    fut.as_mut().poll(&mut cx).is_pending(),
+    "an empty selector must stay pending"
   );
+  assert_eq!(wake_cnt.0.load(Ordering::Relaxed), 0);
+  thread::scope(|scope| {
+    scope.spawn(|| tx.try_send(7).expect("send"));
+  });
+  assert_eq!(wake_cnt.0.load(Ordering::Relaxed), 1);
+  match fut.as_mut().poll(&mut cx) {
+    Poll::Ready(Ok(tok)) => {
+      assert_eq!(tok.slot_idx(), slot);
+      assert_eq!(tok.recv(&rx), 7);
+    }
+    other => panic!("selector did not become ready: {}", other.is_ready()),
+  }
 }
 
 /// A rejected add must not raise `word_cnt` or leave an empty overflow block.
@@ -176,7 +119,6 @@ fn empty_select_parks_without_stale_bit_self_wake() {
   let waker = Waker::from(Arc::clone(&wake_cnt));
   let mut cx = Context::from_waker(&waker);
   let state = Arc::clone(sel.state());
-  let sc = sel.__sc_all();
 
   {
     let mut fut = pin!(sel.select_async());
@@ -187,10 +129,7 @@ fn empty_select_parks_without_stale_bit_self_wake() {
       "an empty selector must park without a self-wake"
     );
     assert!(!state.any_ready(), "add must not seed a stale bit");
-    assert!(
-      state.is_waiting_sc(sc),
-      "the selector must park on the first poll"
-    );
+    assert!(state.is_armed(), "the selector must park on the first poll");
 
     tx_li[3].try_send(99).expect("send after park");
     assert_eq!(
@@ -214,7 +153,7 @@ fn empty_select_parks_without_stale_bit_self_wake() {
   );
   assert!(!state.any_ready(), "the drained bit stays clear");
   assert!(
-    state.is_waiting_sc(sc),
+    state.is_armed(),
     "the selector must park again on the first poll"
   );
 }
@@ -238,7 +177,6 @@ fn select_add_ready_and_closed_then_empty_park_does_not_self_wake() {
   let waker = Waker::from(Arc::clone(&wake_cnt));
   let mut cx = Context::from_waker(&waker);
   let state = Arc::clone(sel.state());
-  let sc = sel.__sc_all();
 
   {
     let mut fut = pin!(sel.select_async());
@@ -249,7 +187,7 @@ fn select_add_ready_and_closed_then_empty_park_does_not_self_wake() {
       "empty park after consuming pre-seeded slot and closed peer must not self-wake"
     );
     assert!(!state.any_ready(), "bitmap must have no stale bits");
-    assert!(state.is_waiting_sc(sc), "selector must park on first poll");
+    assert!(state.is_armed(), "selector must park on first poll");
   }
   drop(tx0);
 }
@@ -266,7 +204,6 @@ fn select_dual_wake_unarmed_drain_then_empty_park_does_not_self_wake() {
   let waker = Waker::from(Arc::clone(&wake_cnt));
   let mut cx = Context::from_waker(&waker);
   let state = Arc::clone(sel.state());
-  let sc = sel.__sc_all();
 
   {
     let mut fut = pin!(sel.select_async());
@@ -296,13 +233,78 @@ fn select_dual_wake_unarmed_drain_then_empty_park_does_not_self_wake() {
       "empty park after unarmed drain must not self-wake"
     );
     assert!(!state.any_ready(), "stale readiness bit must be cleared");
-    assert!(state.is_waiting_sc(sc), "selector must park on first poll");
+    assert!(state.is_armed(), "selector must park on first poll");
   }
   drop((tx0, tx1));
 }
 
+#[cfg_attr(miri, ignore = "allocating 32k channels is too slow under Miri")]
 #[test]
 fn slot_cap_rejects_exactly_at_capacity() {
-  assert_eq!(SelState::__check_slot(SLOT_CAP - 1), Ok(()));
-  assert_eq!(SelState::__check_slot(SLOT_CAP), Err(SelectError::Full));
+  let mut mux: Multiplex<mpsc::Ring<u8>> = Multiplex::new();
+  let mut tx_li = Vec::with_capacity(SLOT_CAP);
+  for _ in 0..SLOT_CAP {
+    tx_li.push(mux.try_bounded_tx(1).expect("within SLOT_CAP"));
+  }
+  assert_eq!(
+    mux.try_bounded_tx(1).err(),
+    Some(SelectError::Full),
+    "SLOT_CAP + 1 must fail with SelectError::Full"
+  );
+  assert_eq!(
+    mux
+      .try_bounded_tx_with_weight(1, NonZeroUsize::new(1).expect("nz"))
+      .err(),
+    Some(SelectError::Full)
+  );
+  assert_eq!(mux.try_bounded_async_tx(1).err(), Some(SelectError::Full));
+  drop(tx_li);
+
+  let mut null_li = Vec::with_capacity(SLOT_CAP + 1);
+  for _ in 0..=SLOT_CAP {
+    null_li.push(mpmc::null_block());
+  }
+  let mut sel = Select::new(SelectMode::Rr);
+  for (_, rx) in &null_li[..SLOT_CAP] {
+    sel.add(rx).expect("within SLOT_CAP");
+  }
+  assert_eq!(sel.add(&null_li[SLOT_CAP].1), Err(SelectError::Full));
+}
+
+/// When `has_ready_post_barrier` discovers readiness during `arm_async`,
+/// `Select::select_async` and `Multiplex::recv_async` must emit exactly one wake.
+#[test]
+fn post_barrier_ready_emits_single_wake() {
+  let (tx, rx) = mpsc::bounded_block::<u64>(4);
+  let mut sel = Select::new(SelectMode::Rr);
+  sel.add(&rx).expect("add");
+  let wake_cnt = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&wake_cnt));
+  let mut cx = Context::from_waker(&waker);
+
+  // Use `SelState::arm_async` directly to simulate the post-barrier ready path
+  // without triggering a separate `notify` wake.
+  let state = Arc::clone(sel.state());
+  tx.try_send(5).expect("send");
+  let ready = state.arm_async(&waker, true, || {
+    // Only mark bit when item is present; `set_bit` does not wake on its own.
+    !rx.is_empty()
+  });
+  assert!(ready);
+  assert_eq!(
+    wake_cnt.0.load(Ordering::Relaxed),
+    0,
+    "arm_async recheck must not fire an extra wake before caller self-wake"
+  );
+  assert_eq!(rx.try_recv(), Ok(5));
+
+  // Verify `Multiplex::recv_async` wakes cleanly once.
+  let mut mux: Multiplex<mpsc::Ring<u64>> = Multiplex::new();
+  let mtx = mux.try_bounded_tx(4).expect("try_bounded_tx");
+  let mut mux_fut = pin!(mux.recv_async());
+  assert!(mux_fut.as_mut().poll(&mut cx).is_pending());
+  assert_eq!(wake_cnt.0.load(Ordering::Relaxed), 0);
+  mtx.try_send(77).expect("mux send");
+  assert_eq!(wake_cnt.0.load(Ordering::Relaxed), 1);
+  assert_eq!(mux_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(77)));
 }

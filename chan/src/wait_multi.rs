@@ -446,6 +446,31 @@ impl WaitReg for MultiWait {
     !removed
   }
 
+  type BlockSlot = BlockNode;
+
+  #[inline]
+  fn new_block_slot() -> BlockNode {
+    BlockNode::new()
+  }
+
+  #[inline]
+  unsafe fn reg_blocking_slot(&self, slot: &BlockNode) -> bool {
+    // SAFETY: forwarded from this method's contract.
+    unsafe { self.reg_blocking(slot) }
+  }
+
+  #[inline]
+  unsafe fn park_blocking_slot(&self, slot: &BlockNode, timeout: Option<Duration>) {
+    // SAFETY: forwarded from this method's contract.
+    unsafe { self.park_blocking(slot, timeout) }
+  }
+
+  #[inline]
+  unsafe fn finish_blocking_slot(&self, slot: &BlockNode) -> bool {
+    // SAFETY: forwarded from this method's contract.
+    unsafe { self.finish_blocking(slot) }
+  }
+
   const TRACK_WAITER: bool = true;
   const HAS_MULTI_WAITER: bool = true;
 
@@ -627,21 +652,5 @@ impl WaitReg for MultiWait {
     if let Some(hook) = guard.ui_hook.as_ref() {
       hook.reset_idle();
     }
-  }
-}
-
-impl MultiWait {
-  /// Returns `true` when the registry lock is currently free.
-  #[doc(hidden)]
-  #[inline]
-  pub fn __is_unlocked(&self) -> bool {
-    self.inner.try_lock().is_some()
-  }
-
-  /// Test-only forwarder for `sync_sel_armed`.
-  #[doc(hidden)]
-  #[inline]
-  pub fn __sync_sel_armed(&self) {
-    self.sync_sel_armed();
   }
 }

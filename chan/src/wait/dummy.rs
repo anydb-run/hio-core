@@ -51,20 +51,24 @@ impl WaitReg for DummyWait {
     false
   }
 
-  const NEEDS_NODE: bool = false;
+  type BlockSlot = ();
+
+  #[inline]
+  fn new_block_slot() {}
+
   const TRACK_WAITER: bool = false;
   const HAS_MULTI_WAITER: bool = false;
 
   #[inline]
-  unsafe fn reg_blocking_opt(&self, _node: Option<&BlockNode>) -> bool {
+  unsafe fn reg_blocking_slot(&self, _slot: &()) -> bool {
     !self.is_closed()
   }
 
   #[inline]
-  unsafe fn park_blocking_opt(&self, _node: Option<&BlockNode>, _timeout: Option<Duration>) {}
+  unsafe fn park_blocking_slot(&self, _slot: &(), _timeout: Option<Duration>) {}
 
   #[inline]
-  unsafe fn finish_blocking_opt(&self, _node: Option<&BlockNode>) -> bool {
+  unsafe fn finish_blocking_slot(&self, _slot: &()) -> bool {
     false
   }
 

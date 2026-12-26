@@ -4,7 +4,7 @@ mod budget;
 mod local_chan;
 mod mpsc_fifo;
 mod rt_spec;
-mod size_probe;
+mod rx_close_drain;
 #[path = "../support/mod.rs"]
 mod support;
 mod topology;
