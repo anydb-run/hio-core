@@ -751,3 +751,19 @@ fn abort_guard_aborts_on_drop_and_disarm_cancels_drop_abort() {
   src.abort();
   assert!(tok2.is_aborted());
 }
+
+#[test]
+fn abort_token_id_matches_source_and_clones_and_differs_across_sources() {
+  let src_a = AbortSource::new();
+  let src_b = AbortSource::new();
+  let tok_a1 = src_a.token();
+  let tok_a2 = tok_a1.clone();
+  let tok_a3 = src_a.token();
+  let tok_b = src_b.token();
+
+  assert_eq!(tok_a1.id(), src_a.id());
+  assert_eq!(tok_a1.id(), tok_a2.id());
+  assert_eq!(tok_a1.id(), tok_a3.id());
+  assert_ne!(tok_a1.id(), tok_b.id());
+  assert_ne!(src_a.id(), src_b.id());
+}

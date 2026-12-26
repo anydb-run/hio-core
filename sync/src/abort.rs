@@ -70,6 +70,13 @@ impl AbortSource {
     }
   }
 
+  /// Returns a stable single-core identity for the shared cancellation source.
+  #[inline]
+  #[must_use]
+  pub fn id(&self) -> usize {
+    Rc::as_ptr(&self.inner).addr()
+  }
+
   /// Creates a lightweight single-core cloneable listener token.
   #[inline]
   pub fn token(&self) -> AbortToken {
@@ -209,6 +216,13 @@ pub struct AbortToken {
 }
 
 impl AbortToken {
+  /// Returns a stable single-core identity matching the owning [`AbortSource`].
+  #[inline]
+  #[must_use]
+  pub fn id(&self) -> usize {
+    Rc::as_ptr(&self.inner).addr()
+  }
+
   /// Whether the owning [`AbortSource`] has triggered abort.
   #[inline]
   pub fn is_aborted(&self) -> bool {
