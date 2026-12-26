@@ -555,7 +555,7 @@ mod cross_thread {
     }
     gate.store(true, Ordering::Release);
     for h in ctx.threads.borrow_mut().drain(..) {
-      let _ = h.join();
+      assert!(h.join().is_ok());
     }
     assert!(ctx.wake_ops.load(Ordering::Relaxed) >= 6 * 48 + 12);
   }

@@ -115,7 +115,7 @@ mod sync_wake {
 
     #[inline]
     pub(super) fn clear_queued(&self) {
-      self.queued.store(false, Ordering::Release);
+      self.queued.swap(false, Ordering::AcqRel);
     }
 
     #[inline]
