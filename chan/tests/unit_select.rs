@@ -1,6 +1,7 @@
 //! Selector async parking, single-wake, and capacity tests for `Select` and `Multiplex`.
 
 use std::{
+  hint::spin_loop,
   num::NonZeroUsize,
   pin::pin,
   sync::{
@@ -275,36 +276,80 @@ fn slot_cap_rejects_exactly_at_capacity() {
 /// `Select::select_async` and `Multiplex::recv_async` must emit exactly one wake.
 #[test]
 fn post_barrier_ready_emits_single_wake() {
-  let (tx, rx) = mpsc::bounded_block::<u64>(4);
-  let mut sel = Select::new(SelectMode::Rr);
-  sel.add(&rx).expect("add");
-  let wake_cnt = Arc::new(CountWaker(AtomicUsize::new(0)));
-  let waker = Waker::from(Arc::clone(&wake_cnt));
-  let mut cx = Context::from_waker(&waker);
+  let rounds = if cfg!(miri) { 24usize } else { 400usize };
 
-  // Use `SelState::arm_async` directly to simulate the post-barrier ready path
-  // without triggering a separate `notify` wake.
-  let state = Arc::clone(sel.state());
-  tx.try_send(5).expect("send");
-  let ready = state.arm_async(&waker, true, || {
-    // Only mark bit when item is present; `set_bit` does not wake on its own.
-    !rx.is_empty()
-  });
-  assert!(ready);
-  assert_eq!(
-    wake_cnt.0.load(Ordering::Relaxed),
-    0,
-    "arm_async recheck must not fire an extra wake before caller self-wake"
-  );
-  assert_eq!(rx.try_recv(), Ok(5));
+  // Exercise the real `Select::select_async` path racing producer `try_send`
+  // against the `intent_armed -> arm_async -> has_ready_post_barrier` window.
+  for round in 0..rounds {
+    let cap = if round % 2 == 0 { 512 } else { 4 };
+    let (tx, rx) = mpsc::bounded_block::<u64>(cap);
+    let mut sel = Select::new(SelectMode::Rr);
+    let slot = sel.add(&rx).expect("add");
+    let state = Arc::clone(sel.state());
+    let wake_cnt = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wake_cnt));
+    let mut cx = Context::from_waker(&waker);
+    let mut fut = pin!(sel.select_async());
 
-  // Verify `Multiplex::recv_async` wakes cleanly once.
-  let mut mux: Multiplex<mpsc::Ring<u64>> = Multiplex::new();
-  let mtx = mux.try_bounded_tx(4).expect("try_bounded_tx");
-  let mut mux_fut = pin!(mux.recv_async());
-  assert!(mux_fut.as_mut().poll(&mut cx).is_pending());
-  assert_eq!(wake_cnt.0.load(Ordering::Relaxed), 0);
-  mtx.try_send(77).expect("mux send");
-  assert_eq!(wake_cnt.0.load(Ordering::Relaxed), 1);
-  assert_eq!(mux_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(77)));
+    thread::scope(|scope| {
+      scope.spawn(|| {
+        while !state.intent_armed() {
+          spin_loop();
+        }
+        assert!(tx.try_send(round as u64).is_ok());
+      });
+      assert!(
+        fut.as_mut().poll(&mut cx).is_pending(),
+        "round {round}: first poll after intent_armed must return Pending"
+      );
+    });
+    assert_eq!(
+      wake_cnt.0.load(Ordering::Acquire),
+      1,
+      "round {round}: Select::select_async must emit exactly one wake"
+    );
+    let polled = fut.as_mut().poll(&mut cx);
+    assert!(
+      matches!(polled, Poll::Ready(Ok(_))),
+      "round {round}: Select did not deliver item"
+    );
+    if let Poll::Ready(Ok(tok)) = polled {
+      assert_eq!(tok.slot_idx(), slot);
+      assert_eq!(tok.recv(&rx), round as u64);
+    }
+  }
+
+  // Exercise the real `Multiplex::recv_async` path across the same race window.
+  for round in 0..rounds {
+    let cap = if round % 2 == 0 { 512 } else { 4 };
+    let mut mux: Multiplex<mpsc::Ring<u64>> = Multiplex::new();
+    let mtx = mux.try_bounded_tx(cap).expect("try_bounded_tx");
+    let state = Arc::clone(mux.state());
+    let wake_cnt = Arc::new(CountWaker(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&wake_cnt));
+    let mut cx = Context::from_waker(&waker);
+    let mut mux_fut = pin!(mux.recv_async());
+
+    thread::scope(|scope| {
+      scope.spawn(|| {
+        while !state.intent_armed() {
+          spin_loop();
+        }
+        assert!(mtx.try_send(round as u64).is_ok());
+      });
+      assert!(
+        mux_fut.as_mut().poll(&mut cx).is_pending(),
+        "round {round}: first mux poll after intent_armed must return Pending"
+      );
+    });
+    assert_eq!(
+      wake_cnt.0.load(Ordering::Acquire),
+      1,
+      "round {round}: Multiplex::recv_async must emit exactly one wake"
+    );
+    assert_eq!(
+      mux_fut.as_mut().poll(&mut cx),
+      Poll::Ready(Ok(round as u64))
+    );
+  }
 }

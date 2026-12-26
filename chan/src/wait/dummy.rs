@@ -6,7 +6,7 @@ use core::{
   time::Duration,
 };
 
-use super::{BlockNode, WaitReg};
+use super::WaitReg;
 use crate::sel_state::{SelHandle, SelState};
 #[cfg(feature = "rt")]
 use crate::ui_wake::UiWakeHook;
@@ -41,36 +41,26 @@ impl WaitReg for DummyWait {
     false
   }
 
-  unsafe fn reg_blocking(&self, _node: &BlockNode) -> bool {
-    !self.is_closed()
-  }
-
-  unsafe fn park_blocking(&self, _node: &BlockNode, _timeout: Option<Duration>) {}
-
-  unsafe fn finish_blocking(&self, _node: &BlockNode) -> bool {
-    false
-  }
-
   type BlockSlot = ();
 
   #[inline]
   fn new_block_slot() {}
 
-  const TRACK_WAITER: bool = false;
-  const HAS_MULTI_WAITER: bool = false;
-
   #[inline]
-  unsafe fn reg_blocking_slot(&self, _slot: &()) -> bool {
+  unsafe fn reg_blocking(&self, _slot: &()) -> bool {
     !self.is_closed()
   }
 
   #[inline]
-  unsafe fn park_blocking_slot(&self, _slot: &(), _timeout: Option<Duration>) {}
+  unsafe fn park_blocking(&self, _slot: &(), _timeout: Option<Duration>) {}
 
   #[inline]
-  unsafe fn finish_blocking_slot(&self, _slot: &()) -> bool {
+  unsafe fn finish_blocking(&self, _slot: &()) -> bool {
     false
   }
+
+  const TRACK_WAITER: bool = false;
+  const HAS_MULTI_WAITER: bool = false;
 
   #[inline]
   fn sc(&self) -> bool {

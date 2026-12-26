@@ -3,8 +3,8 @@
 use core::{
   future::Future,
   pin::pin,
-  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-  task::{Context, Waker},
+  sync::atomic::{AtomicUsize, Ordering},
+  task::{Context, Poll, Waker},
 };
 use std::{
   sync::{Arc, Barrier},
@@ -13,7 +13,7 @@ use std::{
 };
 
 use hio_chan::{
-  Multiplex, RecvErr, mpmc, mpsc,
+  Multiplex, RecvErr, Select, SelectMode, mpmc, mpsc,
   oneshot::{self, OneshotTx},
   spsc,
 };
@@ -413,7 +413,6 @@ fn multi_producer_inflight_close_drains_all_items() {
     let (tx, rx) = mpsc::bounded_async::<Request>(8);
     let tx_keep = tx.clone();
     let start = Arc::new(Barrier::new(3));
-    let done = Arc::new(AtomicBool::new(false));
 
     thread::scope(|s| {
       for _ in 0..2 {
@@ -431,7 +430,6 @@ fn multi_producer_inflight_close_drains_all_items() {
       start.wait();
       while rx.try_recv().is_ok() {}
       drop(rx);
-      done.store(true, Ordering::Release);
     });
     drop(tx);
     drop(tx_keep);
@@ -454,19 +452,101 @@ fn cancel_woken_spsc_recv_and_mux_single_wake() {
   }
 
   let (tx, mut rx) = spsc::bounded_async::<u64>(4);
-  let waker = Waker::from(Arc::new(CountWaker(AtomicUsize::new(0))));
+  let spsc_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let waker = Waker::from(Arc::clone(&spsc_wakes));
   let mut cx = Context::from_waker(&waker);
   {
     let mut fut = pin!(rx.recv());
     assert!(fut.as_mut().poll(&mut cx).is_pending());
-    tx.try_send(1).expect("send 1");
-    tx.try_send(2).expect("send 2");
-    // Drop `fut` while `was_woken` is true and queue is non-empty.
+    assert!(tx.try_send(1).is_ok());
+    assert!(tx.try_send(2).is_ok());
+    // Dropping `fut` while `was_woken` is true on SPSC must emit no extra wake.
   }
+  assert_eq!(spsc_wakes.0.load(Ordering::Acquire), 1);
   assert_eq!(rx.try_recv(), Ok(1));
   assert_eq!(rx.try_recv(), Ok(2));
 
-  // Verify `RecvErr` after `tx` drops.
   drop(tx);
   assert_eq!(block_on(rx.recv()), Err(RecvErr));
+
+  // Verify `Select::select_async` emits strictly one wake on arrival.
+  let (stx, srx) = mpsc::bounded_async::<u64>(4);
+  let mut sel = Select::new(SelectMode::Rr);
+  assert!(sel.add(&srx).is_ok());
+  let sel_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let sel_waker = Waker::from(Arc::clone(&sel_wakes));
+  let mut sel_cx = Context::from_waker(&sel_waker);
+  let mut sel_fut = pin!(sel.select_async());
+  assert!(sel_fut.as_mut().poll(&mut sel_cx).is_pending());
+  assert!(stx.try_send(10).is_ok());
+  assert_eq!(sel_wakes.0.load(Ordering::Acquire), 1);
+  let sel_polled = sel_fut.as_mut().poll(&mut sel_cx);
+  assert!(matches!(sel_polled, Poll::Ready(Ok(_))));
+  if let Poll::Ready(Ok(tok)) = sel_polled {
+    assert_eq!(tok.recv(&srx), 10);
+  }
+
+  // Verify `Multiplex::recv_async` emits strictly one wake on arrival.
+  let mut mux: Multiplex<mpsc::Ring<u64>> = Multiplex::new();
+  let Ok(mtx) = mux.try_bounded_tx(4) else {
+    assert!(mux.try_bounded_tx(4).is_ok());
+    return;
+  };
+  let mux_wakes = Arc::new(CountWaker(AtomicUsize::new(0)));
+  let mux_waker = Waker::from(Arc::clone(&mux_wakes));
+  let mut mux_cx = Context::from_waker(&mux_waker);
+  let mut mux_fut = pin!(mux.recv_async());
+  assert!(mux_fut.as_mut().poll(&mut mux_cx).is_pending());
+  assert!(mtx.try_send(20).is_ok());
+  assert_eq!(mux_wakes.0.load(Ordering::Acquire), 1);
+  assert_eq!(mux_fut.as_mut().poll(&mut mux_cx), Poll::Ready(Ok(20)));
+}
+
+/// 8-producer close storm over an unbounded channel carrying heavy `Drop` items
+/// must drain every item cleanly without blocking concurrent producers.
+#[test]
+fn close_storm_heavy_drop_8_producers_drains_all_nonblocking() {
+  struct HeavyItem {
+    _buf: Vec<u8>,
+    dropped: Arc<AtomicUsize>,
+  }
+  impl Drop for HeavyItem {
+    fn drop(&mut self) {
+      self.dropped.fetch_add(1, Ordering::AcqRel);
+    }
+  }
+
+  let prod_cnt = if cfg!(miri) { 3usize } else { 8usize };
+  let per_prod = if cfg!(miri) { 12usize } else { 200usize };
+  let dropped = Arc::new(AtomicUsize::new(0));
+  let (tx, rx) = mpsc::unbounded_block::<HeavyItem>();
+  let barrier = Arc::new(Barrier::new(prod_cnt + 1));
+
+  thread::scope(|s| {
+    for p in 0..prod_cnt {
+      let t = tx.clone();
+      let b = Arc::clone(&barrier);
+      let d = Arc::clone(&dropped);
+      s.spawn(move || {
+        b.wait();
+        for i in 0..per_prod {
+          let item = HeavyItem {
+            _buf: vec![(p ^ i) as u8; 256],
+            dropped: Arc::clone(&d),
+          };
+          if t.try_send(item).is_err() {
+            // Closed error returns item, which drops immediately here.
+          }
+        }
+      });
+    }
+    barrier.wait();
+    // Drain a small prefix then drop `rx` mid-storm to trigger concurrent close-drain.
+    for _ in 0..4 {
+      let _ = rx.try_recv();
+    }
+    drop(rx);
+  });
+  drop(tx);
+  assert_eq!(dropped.load(Ordering::Acquire), prod_cnt * per_prod);
 }

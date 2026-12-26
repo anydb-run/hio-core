@@ -46,6 +46,7 @@ extern crate alloc;
 mod blocking;
 #[cfg(feature = "std")]
 mod blocking_job;
+mod cold;
 mod cold_mutex;
 mod comb;
 mod error;
@@ -70,7 +71,8 @@ pub use blocking::{
   BlockingCfg, BlockingHandle, BlockingPool, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_THREAD, WorkerInit,
   spawn_blocking, try_spawn_blocking,
 };
-pub use comb::{Either, join, select, try_join};
+pub use cold::{ColdStack, cold_pin, cold_stack};
+pub use comb::{Either, join, join_all, join_wave, select, try_join, try_join_all};
 pub use error::ExecError;
 #[cfg(feature = "std")]
 #[doc(hidden)]

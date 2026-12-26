@@ -4,7 +4,6 @@ use core::{task::Waker, time::Duration};
 
 use hio_queue::barrier;
 
-use super::BlockNode;
 use crate::sel_state::{SelHandle, SelState};
 #[cfg(feature = "rt")]
 use crate::ui_wake::UiWakeHook;
@@ -51,29 +50,6 @@ pub trait WaitReg: Send + Sync + Default {
   /// `node` must point to the `AsyncNode` previously passed to `reg_async`.
   unsafe fn cancel_async(&self, node: &Self::AsyncNode) -> bool;
 
-  /// Registers the calling thread on `node` as a blocking waiter.
-  ///
-  /// Returns `false` once the registry is closed.
-  ///
-  /// # Safety
-  ///
-  /// `node` must stay pinned until [`Self::finish_blocking`] returns.
-  unsafe fn reg_blocking(&self, node: &BlockNode) -> bool;
-
-  /// Parks until a wake token is handed over or `timeout` elapses.
-  ///
-  /// # Safety
-  ///
-  /// `node` must stay pinned until [`Self::finish_blocking`] returns.
-  unsafe fn park_blocking(&self, node: &BlockNode, timeout: Option<Duration>);
-
-  /// Releases the registration, `true` when a wake token must be passed on.
-  ///
-  /// # Safety
-  ///
-  /// `node` must be the one passed to [`Self::reg_blocking`] and stay pinned.
-  unsafe fn finish_blocking(&self, node: &BlockNode) -> bool;
-
   /// Stack-pinned blocking wait slot needed while a blocking waiter is queued.
   type BlockSlot: Send;
 
@@ -86,22 +62,22 @@ pub trait WaitReg: Send + Sync + Default {
   ///
   /// # Safety
   ///
-  /// `slot` must stay pinned until [`Self::finish_blocking_slot`] returns.
-  unsafe fn reg_blocking_slot(&self, slot: &Self::BlockSlot) -> bool;
+  /// `slot` must stay pinned until [`Self::finish_blocking`] returns.
+  unsafe fn reg_blocking(&self, slot: &Self::BlockSlot) -> bool;
 
   /// Parks until a wake token is handed over or `timeout` elapses.
   ///
   /// # Safety
   ///
-  /// `slot` must stay pinned until [`Self::finish_blocking_slot`] returns.
-  unsafe fn park_blocking_slot(&self, slot: &Self::BlockSlot, timeout: Option<Duration>);
+  /// `slot` must stay pinned until [`Self::finish_blocking`] returns.
+  unsafe fn park_blocking(&self, slot: &Self::BlockSlot, timeout: Option<Duration>);
 
   /// Releases the blocking registration, `true` when a wake token must be passed on.
   ///
   /// # Safety
   ///
-  /// `slot` must be the one passed to [`Self::reg_blocking_slot`] and stay pinned.
-  unsafe fn finish_blocking_slot(&self, slot: &Self::BlockSlot) -> bool;
+  /// `slot` must be the one passed to [`Self::reg_blocking`] and stay pinned.
+  unsafe fn finish_blocking(&self, slot: &Self::BlockSlot) -> bool;
 
   /// Whether this registry tracks waiters (`false` for `DummyWait` unbounded TX ends).
   const TRACK_WAITER: bool;
@@ -186,6 +162,42 @@ pub trait WaitReg: Send + Sync + Default {
 
   /// Runs the producer-side wake fence, checks for waiters once, and wakes up to `cnt` if present.
   fn try_wake_many(&self, cnt: usize);
+
+  /// Mirrors the receiver-side final drop onto this receiver wait registry's hot probe word.
+  #[inline]
+  fn mark_rx_closed(&self) {}
+
+  /// Reads whether the receiver side has already dropped from the hot probe word.
+  #[inline]
+  fn is_rx_closed(&self) -> bool {
+    false
+  }
+
+  /// Combines [`Self::try_wake_one_after_rmw`] with the mirrored `rx_closed` bit from one probe.
+  #[inline]
+  fn try_wake_one_after_rmw_pub(&self) -> (Option<bool>, bool) {
+    (self.try_wake_one_after_rmw(), self.is_rx_closed())
+  }
+
+  /// Combines [`Self::try_wake_one`] with the mirrored `rx_closed` bit from one probe.
+  #[inline]
+  fn try_wake_one_pub(&self) -> (Option<bool>, bool) {
+    (self.try_wake_one(), self.is_rx_closed())
+  }
+
+  /// Combines [`Self::try_wake_many_after_rmw`] with the mirrored `rx_closed` bit from one probe.
+  #[inline]
+  fn try_wake_many_after_rmw_pub(&self, cnt: usize) -> bool {
+    self.try_wake_many_after_rmw(cnt);
+    self.is_rx_closed()
+  }
+
+  /// Combines [`Self::try_wake_many`] with the mirrored `rx_closed` bit from one probe.
+  #[inline]
+  fn try_wake_many_pub(&self, cnt: usize) -> bool {
+    self.try_wake_many(cnt);
+    self.is_rx_closed()
+  }
 
   /// Wakes up to `cnt` waiters after a batch freed or delivered that many slots.
   ///

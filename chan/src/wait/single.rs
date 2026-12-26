@@ -10,7 +10,7 @@ use core::{
 
 use hio_queue::{CachePad, barrier, park};
 
-use super::{BlockNode, WaitHandle, WaitReg, current_tid, probe_has_waiter, replace_wait_handle};
+use super::{WaitHandle, WaitReg, current_tid, probe_has_waiter, replace_wait_handle};
 #[cfg(feature = "rt")]
 use crate::ui_wake::UiWakeHook;
 use crate::{
@@ -44,6 +44,8 @@ const SW_UI_BIT: u8 = 0b0001_0000;
 /// registration's waker out of the slot. A block that assumes the token was
 /// cleared on re-registration, and drops that kind check, re-reports a wake.
 const SW_WOKEN_BIT: u8 = 0b0010_0000;
+/// Mirrored from `ChanShared::close_rx_and_drain` when the last receiver drops.
+const SW_RX_CLOSED_BIT: u8 = 0b0100_0000;
 const SW_LOCK_BIT: u8 = 0b1000_0000;
 /// Any bit that can require a wake: waiter, selector, or UI gate.
 const SW_WAIT_MASK: u8 = SW_KIND_MASK | SW_SEL_BIT | SW_UI_BIT;
@@ -424,43 +426,28 @@ impl WaitReg for SingleWait {
     (prev & SW_KIND_MASK) == SW_EMPTY && (prev & SW_CLOSED_BIT) == 0
   }
 
-  #[inline]
-  unsafe fn reg_blocking(&self, _node: &BlockNode) -> bool {
-    self.reg_blocking_impl()
-  }
-
-  #[inline]
-  unsafe fn park_blocking(&self, _node: &BlockNode, timeout: Option<Duration>) {
-    self.park_blocking_impl(timeout);
-  }
-
-  #[inline]
-  unsafe fn finish_blocking(&self, _node: &BlockNode) -> bool {
-    self.finish_blocking_impl()
-  }
-
   type BlockSlot = ();
 
   #[inline]
   fn new_block_slot() {}
 
-  const TRACK_WAITER: bool = true;
-  const HAS_MULTI_WAITER: bool = false;
-
   #[inline]
-  unsafe fn reg_blocking_slot(&self, _slot: &()) -> bool {
+  unsafe fn reg_blocking(&self, _slot: &()) -> bool {
     self.reg_blocking_impl()
   }
 
   #[inline]
-  unsafe fn park_blocking_slot(&self, _slot: &(), timeout: Option<Duration>) {
+  unsafe fn park_blocking(&self, _slot: &(), timeout: Option<Duration>) {
     self.park_blocking_impl(timeout);
   }
 
   #[inline]
-  unsafe fn finish_blocking_slot(&self, _slot: &()) -> bool {
+  unsafe fn finish_blocking(&self, _slot: &()) -> bool {
     self.finish_blocking_impl()
   }
+
+  const TRACK_WAITER: bool = true;
+  const HAS_MULTI_WAITER: bool = false;
 
   #[inline]
   fn sc(&self) -> bool {
@@ -549,6 +536,73 @@ impl WaitReg for SingleWait {
     if (fast & SW_WAIT_MASK) != 0 {
       let _ = self.wake_one_with(fast);
     }
+  }
+
+  #[inline]
+  fn mark_rx_closed(&self) {
+    let prev = self.lock_state();
+    self.unlock_state(prev | SW_RX_CLOSED_BIT);
+  }
+
+  #[inline]
+  fn is_rx_closed(&self) -> bool {
+    (self.inner.state.st.load(Ordering::Acquire) & SW_RX_CLOSED_BIT) != 0
+  }
+
+  #[inline]
+  fn try_wake_one_pub(&self) -> (Option<bool>, bool) {
+    let fast = super::probe_wait_u8(
+      self.inner.state.local,
+      self.inner.state.sc,
+      &self.inner.state.st,
+    );
+    let wake = if (fast & SW_WAIT_MASK) != 0 {
+      self.wake_one_with(fast)
+    } else {
+      None
+    };
+    (wake, (fast & SW_RX_CLOSED_BIT) != 0)
+  }
+
+  #[inline]
+  fn try_wake_one_after_rmw_pub(&self) -> (Option<bool>, bool) {
+    let fast = super::probe_wait_u8_after_rmw(
+      self.inner.state.local,
+      self.inner.state.sc,
+      &self.inner.state.st,
+    );
+    let wake = if (fast & SW_WAIT_MASK) != 0 {
+      self.wake_one_with(fast)
+    } else {
+      None
+    };
+    (wake, (fast & SW_RX_CLOSED_BIT) != 0)
+  }
+
+  #[inline]
+  fn try_wake_many_pub(&self, _cnt: usize) -> bool {
+    let fast = super::probe_wait_u8(
+      self.inner.state.local,
+      self.inner.state.sc,
+      &self.inner.state.st,
+    );
+    if (fast & SW_WAIT_MASK) != 0 {
+      let _ = self.wake_one_with(fast);
+    }
+    (fast & SW_RX_CLOSED_BIT) != 0
+  }
+
+  #[inline]
+  fn try_wake_many_after_rmw_pub(&self, _cnt: usize) -> bool {
+    let fast = super::probe_wait_u8_after_rmw(
+      self.inner.state.local,
+      self.inner.state.sc,
+      &self.inner.state.st,
+    );
+    if (fast & SW_WAIT_MASK) != 0 {
+      let _ = self.wake_one_with(fast);
+    }
+    (fast & SW_RX_CLOSED_BIT) != 0
   }
 
   /// A single-waiter registry needs one wake whatever the batch size.

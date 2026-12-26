@@ -1,6 +1,7 @@
 //! Receiver state machine shared by `hio_queue::OneshotRx` and `hio_chan::oneshot::OneshotRx`.
 
 use core::{
+  mem::needs_drop,
   ptr::{NonNull, drop_in_place},
   sync::atomic::Ordering,
   task::{Context, Poll, Waker},
@@ -68,9 +69,14 @@ impl<T: Send, W: OneshotWaker, E: OneshotExt<T, W>> RxCore<T, W, E> {
     // SAFETY: `OS_EXIST` was observed, and only this receiver reads `val`, at most once.
     let val = unsafe { (*(*ptr).val.get()).assume_init_read() };
     if (!E::HAS_EXT || (s & OS_COLD) == 0) && can_rx_free(s) {
+      debug_assert!(
+        E::HAS_EXT || !needs_drop::<E>(),
+        "OneshotExt contract forbids Drop when HAS_EXT is false"
+      );
       // SAFETY: `ptr` owns the `Box::leak` allocation; `val` is moved out,
-      // `OS_COLD == 0` (or `!E::HAS_EXT`) guarantees no cold allocation exists,
-      // and `can_rx_free` guarantees the sender will never touch `ptr` again.
+      // `can_rx_free` guarantees the sender will never touch `ptr` again, and
+      // the unsafe `OneshotExt` contract guarantees `ext` needs no `Drop` or
+      // `release` when `!E::HAS_EXT` or `(s & OS_COLD) == 0`.
       unsafe {
         drop_in_place((*ptr).waker.get());
         dealloc(ptr.cast::<u8>(), Layout::new::<OneshotKernel<T, W, E>>());
@@ -101,8 +107,7 @@ impl<T: Send, W: OneshotWaker, E: OneshotExt<T, W>> RxCore<T, W, E> {
   pub fn try_recv(&mut self) -> Result<T, TryRecvErr> {
     let inner = match *self {
       Self::Open(inner) => inner,
-      Self::Taken => return Err(TryRecvErr::Empty),
-      Self::Closed => return Err(TryRecvErr::Closed),
+      Self::Taken | Self::Closed => return Err(TryRecvErr::Closed),
     };
     // SAFETY: the receiver did not exit, so the kernel is alive.
     let s = unsafe { inner.as_ref() }.state.load(Ordering::Acquire);
@@ -142,6 +147,10 @@ impl<T: Send, W: OneshotWaker, E: OneshotExt<T, W>> RxCore<T, W, E> {
   }
 
   /// Runs `f` on the extension under `OS_LOCK` and marks the cold UI hook armed if open.
+  ///
+  /// When a concurrent `tx_exit` closes the channel before `OS_UI_HOOK` can be
+  /// armed, fires the installed UI wake adapter after releasing `OS_LOCK` so no
+  /// close-window wake is lost.
   #[inline]
   pub fn arm_cold_ui<R>(&self, f: impl FnOnce(&E) -> R) -> Option<R> {
     if let Self::Open(inner) = *self {
@@ -149,7 +158,16 @@ impl<T: Send, W: OneshotWaker, E: OneshotExt<T, W>> RxCore<T, W, E> {
       let kernel = unsafe { inner.as_ref() };
       let _ = kernel.lock_state();
       let res = f(&kernel.ext);
-      let _ = kernel.unlock_arm_if_open(OS_UI_HOOK | OS_COLD, 0);
+      let post = kernel.unlock_arm_if_open(OS_UI_HOOK | OS_COLD, 0);
+      if E::HAS_EXT && (post & OS_UI_HOOK) == 0 {
+        let _ = kernel.lock_state();
+        kernel.ext.arm_ui();
+        let ui_wake = kernel.ext.take_ui_wake();
+        kernel.unlock_plain();
+        if let Some(adapter) = ui_wake {
+          E::fire_ui_wake(adapter);
+        }
+      }
       Some(res)
     } else {
       None

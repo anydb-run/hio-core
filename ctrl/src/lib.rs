@@ -13,7 +13,7 @@ mod rate;
 
 pub use backoff::{
   AbortableBackoff, BackoffErr, BackoffResult, BackoffState, CAS_BACKOFF_BASE_US,
-  CAS_BACKOFF_CAP_US, ExpBackoff, cas_backoff_dur, cas_backoff_wait,
+  CAS_BACKOFF_CAP_US, ExpBackoff, cas_backoff_dur, cas_backoff_wait, equal_jitter_us,
 };
 pub use deadline::{DeadlineCheck, DeadlineElapsed, min_nonzero_3, min_nonzero_4, smaller_nonzero};
 pub use flight::{FlightLead, SingleFlight};

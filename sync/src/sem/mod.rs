@@ -335,6 +335,55 @@ impl Semaphore {
     acquire_pair_timeout(self, na, other, nb, dur).await
   }
 
+  /// Owned variant of [`Self::try_acquire`] for semaphores held in `Rc`.
+  ///
+  /// The returned permit keeps `self` alive, so a caller can hold it across an
+  /// `.await` or move it into a task without borrowing the owner.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `n` exceeds [`MAX_PERMIT`].
+  #[inline]
+  pub fn try_acquire_owned(
+    self: &Rc<Self>,
+    n: usize,
+  ) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+    Ok(self.try_acquire(n)?.into_owned(Rc::clone(self)))
+  }
+
+  /// Owned variant of [`Self::acquire`] for semaphores held in `Rc`.
+  ///
+  /// The returned permit keeps `self` alive, so a caller can hold it across an
+  /// `.await` or move it into a task without borrowing the owner.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `n` exceeds [`MAX_PERMIT`].
+  #[inline]
+  pub async fn acquire_owned(
+    self: &Rc<Self>,
+    n: usize,
+  ) -> Result<OwnedSemaphorePermit, ClosedError> {
+    let permit = self.acquire(n).await?;
+    Ok(permit.into_owned(Rc::clone(self)))
+  }
+
+  /// Owned variant of [`Self::acquire_timeout`] for semaphores held in `Rc`.
+  ///
+  /// # Panics
+  ///
+  /// Panics when `n` exceeds [`MAX_PERMIT`].
+  #[cfg(feature = "hio_exec")]
+  #[inline]
+  pub async fn acquire_timeout_owned(
+    self: &Rc<Self>,
+    n: usize,
+    dur: Duration,
+  ) -> Result<OwnedSemaphorePermit, AcquireTimeoutError> {
+    let permit = self.acquire_timeout(n, dur).await?;
+    Ok(permit.into_owned(Rc::clone(self)))
+  }
+
   /// Owned variant of [`Self::try_acquire_pair`] for semaphores held in `Rc`.
   ///
   /// The returned permits keep the semaphores alive, so a caller can hold them

@@ -77,7 +77,10 @@ type UiWakeToken = Arc<dyn hio_trait::UiWakeAdapter>;
 #[cfg(not(feature = "rt"))]
 type UiWakeToken = ();
 
-impl<T: Send> OneshotExt<T, WaitHandle> for ColdExt<T> {
+// SAFETY: non-pooled channels pass `cold == false` with `ColdExt(UnsafeCell::new(None))`,
+// leaving no allocation or `Drop` state while `OS_COLD` stays clear; `arm_cold_ui` and
+// `OneshotPool::channel` always set `OS_COLD` whenever `ColdData` is populated.
+unsafe impl<T: Send> OneshotExt<T, WaitHandle> for ColdExt<T> {
   const HAS_EXT: bool = true;
   type UiWake = UiWakeToken;
 
@@ -278,6 +281,7 @@ impl<T: Send> OneshotRx<T> {
   #[cfg(feature = "rt")]
   pub fn bind_ui_wake<A: hio_trait::UiWakeAdapter + 'static>(&self, adapter: A) -> Arc<ChanUiGate> {
     let (hook, gate) = UiWakeHook::new(adapter);
+    hook.arm();
     let mut spare = Some(Box::new(ColdData {
       pool: None,
       ui_hook: Some(hook),

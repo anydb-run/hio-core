@@ -12,7 +12,7 @@ use std::{rc::Rc, time::Instant};
 use hio_ctrl::{
   AbortableBackoff, BackoffErr, CAS_BACKOFF_BASE_US, CAS_BACKOFF_CAP_US, DeadlineCheck,
   DeadlineElapsed, ExpBackoff, SingleFlight, WindowRateLimiter, cas_backoff_dur, cas_backoff_wait,
-  min_nonzero_3, min_nonzero_4, smaller_nonzero,
+  equal_jitter_us, min_nonzero_3, min_nonzero_4, smaller_nonzero,
 };
 use hio_exec::{Executor, sleep, spawn_local};
 use hio_mock::MockDriver;
@@ -293,4 +293,77 @@ fn window_rate_limiter_bounds_keys_evicts_lru_and_promotes_overflow() {
   assert_eq!(burst.count(&9, 99), 20);
   assert!(burst.allow(9, 100));
   assert_eq!(burst.count(&9, 100), 20);
+}
+
+#[test]
+fn exp_backoff_from_duration_equal_jitter_respects_min_floor_and_bounds() {
+  let zero = ExpBackoff::from_duration(Duration::ZERO, Duration::ZERO);
+  assert_eq!(zero.base_us(), 1);
+  assert_eq!(zero.cap_us(), 1);
+  assert_eq!(zero.max_shift(), 63);
+
+  let inverted = ExpBackoff::from_duration(Duration::from_secs(10), Duration::from_secs(2));
+  assert_eq!(inverted.base_us(), 10_000_000);
+  assert_eq!(inverted.cap_us(), 10_000_000);
+
+  let min = Duration::from_secs(5);
+  let max = Duration::from_secs(60);
+  let policy = ExpBackoff::from_duration(min, max);
+  assert_eq!(policy.base_us(), 5_000_000);
+  assert_eq!(policy.cap_us(), 60_000_000);
+
+  for attempt in 0..8_u32 {
+    let ceiling = Duration::from_micros(policy.ceiling_us(attempt));
+    let half = ceiling / 2;
+    let floor = half.max(min);
+    for _ in 0..64 {
+      let delay = policy.equal_jitter_delay(attempt);
+      assert!(delay >= min, "attempt {attempt}: {delay:?} < {min:?}");
+      assert!(delay >= floor, "attempt {attempt}: {delay:?} < {floor:?}");
+      assert!(delay >= half, "attempt {attempt}: {delay:?} < {half:?}");
+      assert!(
+        delay <= ceiling,
+        "attempt {attempt}: {delay:?} > {ceiling:?}"
+      );
+    }
+  }
+
+  let mut state = policy.state();
+  for attempt in 0..8_u32 {
+    assert_eq!(state.attempt(), attempt);
+    let ceiling = Duration::from_micros(policy.ceiling_us(attempt));
+    let floor = (ceiling / 2).max(min);
+    let delay = state.next_equal_jitter();
+    assert!(delay >= min && delay >= floor && delay <= ceiling);
+  }
+  assert_eq!(state.attempt(), 8);
+  state.reset();
+  assert_eq!(state.attempt(), 0);
+  assert_eq!(state.next_equal_jitter(), min);
+}
+
+#[test]
+fn equal_jitter_us_is_deterministic_and_bounded() {
+  assert_eq!(equal_jitter_us(0, 1_000, 0, 42), 0);
+  assert_eq!(equal_jitter_us(1_000, 0, 0, 42), 0);
+
+  let base = 25_000_u64;
+  let cap = 5_000_000_u64;
+  for attempt in [0_u32, 1, 2, 5, 10, 63, 70] {
+    let ceiling = 1_u64
+      .checked_shl(attempt.min(63))
+      .and_then(|mul| base.checked_mul(mul))
+      .map_or(cap, |v| v.min(cap));
+    let floor = (ceiling / 2).max(base);
+    let a = equal_jitter_us(base, cap, attempt, 0x1234_5678_9abc_def0);
+    let b = equal_jitter_us(base, cap, attempt, 0x1234_5678_9abc_def0);
+    assert_eq!(a, b);
+    for seed in 0_u64..128 {
+      let val = equal_jitter_us(base, cap, attempt, seed);
+      assert!(
+        val >= floor && val >= base && val <= ceiling,
+        "attempt {attempt} seed {seed}: {val} not in [{floor}, {ceiling}]"
+      );
+    }
+  }
 }

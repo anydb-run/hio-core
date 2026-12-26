@@ -118,8 +118,8 @@ fn recv_slow<F: Flavor>(
       return Err(RecvTimeoutErr::Timeout);
     }
     let node_ref = node_slot.get_or_insert_with(F::RxReg::new_block_slot);
-    // SAFETY: `node_slot` stays pinned on this frame until `finish_blocking_slot` returns.
-    if !unsafe { shared.rx_wait.reg_blocking_slot(node_ref) } {
+    // SAFETY: `node_slot` stays pinned on this frame until `finish_blocking` returns.
+    if !unsafe { shared.rx_wait.reg_blocking(node_ref) } {
       // SAFETY: the channel handle owns the consumer endpoint for this flavor.
       if let Some(val) = unsafe { shared.inner.queue().try_pop() } {
         shared.on_recv();
@@ -136,14 +136,14 @@ fn recv_slow<F: Flavor>(
     // SAFETY: the channel handle owns the consumer endpoint for this flavor.
     if let Some(val) = unsafe { shared.inner.queue().try_pop_final() } {
       // SAFETY: `node_ref` is still pinned on this frame.
-      let was_woken = unsafe { shared.rx_wait.finish_blocking_slot(node_ref) };
+      let was_woken = unsafe { shared.rx_wait.finish_blocking(node_ref) };
       shared.relay_recv_baton(was_woken);
       shared.on_recv();
       return Ok(val);
     }
     if shared.is_rx_closed() {
       // SAFETY: `node_ref` is still pinned on this frame.
-      let _ = unsafe { shared.rx_wait.finish_blocking_slot(node_ref) };
+      let _ = unsafe { shared.rx_wait.finish_blocking(node_ref) };
       return pop_after_close(shared).map_err(|_| RecvTimeoutErr::Closed);
     }
 
@@ -154,7 +154,7 @@ fn recv_slow<F: Flavor>(
         if now >= dl {
           // Unlinks the slot cleanly and forwards the baton if woken just before the deadline.
           // SAFETY: `node_ref` is still pinned on this frame.
-          let was_woken = unsafe { shared.rx_wait.finish_blocking_slot(node_ref) };
+          let was_woken = unsafe { shared.rx_wait.finish_blocking(node_ref) };
           // SAFETY: the channel handle owns the consumer endpoint for this flavor.
           if let Some(val) = unsafe { shared.inner.queue().try_pop_final() } {
             shared.relay_recv_baton(was_woken);
@@ -169,9 +169,9 @@ fn recv_slow<F: Flavor>(
     };
 
     // SAFETY: `node_ref` stays pinned across the park and the finish below.
-    unsafe { shared.rx_wait.park_blocking_slot(node_ref, rem) };
+    unsafe { shared.rx_wait.park_blocking(node_ref, rem) };
     // SAFETY: `node_ref` is still pinned on this frame.
-    let was_woken = unsafe { shared.rx_wait.finish_blocking_slot(node_ref) };
+    let was_woken = unsafe { shared.rx_wait.finish_blocking(node_ref) };
     // SAFETY: the channel handle owns the consumer endpoint for this flavor.
     if let Some(val) = unsafe { shared.inner.queue().try_pop_final() } {
       shared.relay_recv_baton(was_woken);

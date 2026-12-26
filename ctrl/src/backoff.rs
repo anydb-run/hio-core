@@ -55,6 +55,17 @@ impl ExpBackoff {
     }
   }
 
+  /// Builds a policy from `[min, max]` durations with `max_shift = 63`.
+  #[inline]
+  #[must_use]
+  pub fn from_duration(min: Duration, max: Duration) -> Self {
+    let base_us = u64::try_from(min.as_micros()).unwrap_or(u64::MAX).max(1);
+    let cap_us = u64::try_from(max.as_micros())
+      .unwrap_or(u64::MAX)
+      .max(base_us);
+    Self::new(base_us, cap_us, 63)
+  }
+
   /// Policy matching the compare-and-swap retry constants.
   #[inline]
   #[must_use]
@@ -83,11 +94,44 @@ impl ExpBackoff {
     self.max_shift
   }
 
+  /// Delay ceiling in microseconds for `attempt`, bounded by `[max(base_us, 1), max(cap_us, 1)]`.
+  #[inline]
+  #[must_use]
+  pub const fn ceiling_us(self, attempt: u32) -> u64 {
+    let shift_len = if attempt < self.max_shift {
+      attempt
+    } else {
+      self.max_shift
+    };
+    let shifted = match 1_u64.checked_shl(shift_len) {
+      Some(mul) => match self.base_us.checked_mul(mul) {
+        Some(val) => val,
+        None => self.cap_us,
+      },
+      None => self.cap_us,
+    };
+    let capped = if shifted < self.cap_us {
+      shifted
+    } else {
+      self.cap_us
+    };
+    if capped < 1 { 1 } else { capped }
+  }
+
   /// Draws one fully jittered delay for `attempt`.
   #[inline]
   #[must_use]
   pub fn delay(self, attempt: u32) -> Duration {
     Duration::from_micros(1 + jitter_us(self, attempt))
+  }
+
+  /// Draws one equal-jittered delay in `[max(ceiling / 2, base_us), ceiling]`.
+  #[inline]
+  #[must_use]
+  pub fn equal_jitter_delay(&self, attempt: u32) -> Duration {
+    let ceiling = self.ceiling_us(attempt);
+    let floor = (ceiling / 2).max(self.base_us.min(ceiling)).max(1);
+    Duration::from_micros(fastrand::u64(floor..=ceiling))
   }
 
   /// Starts a stateful retry sequence under this policy.
@@ -111,14 +155,39 @@ impl Default for ExpBackoff {
 /// Draws the jittered microsecond delay, excluding the one-microsecond floor.
 #[inline]
 fn jitter_us(cfg: ExpBackoff, attempt: u32) -> u64 {
-  let shift_len = attempt.min(cfg.max_shift);
-  let ceiling = cfg
-    .base_us
+  fastrand::u64(0..cfg.ceiling_us(attempt))
+}
+
+/// Mixes a 64-bit integer deterministically via SplitMix64.
+#[inline]
+const fn splitmix64(mut x: u64) -> u64 {
+  x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+  x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+  x ^ (x >> 31)
+}
+
+/// Computes deterministic equal-jittered exponential backoff in microseconds.
+///
+/// Positive bounds yield a value in `[max(ceiling / 2, base_us), ceiling]`,
+/// where `ceiling = min(base_us << min(attempt, 63), max(base_us, cap_us))`.
+/// Zero `base_us` or `cap_us` returns `0`.
+#[inline]
+#[must_use]
+pub fn equal_jitter_us(base_us: u64, cap_us: u64, attempt: u32, seed: u64) -> u64 {
+  if base_us == 0 || cap_us == 0 {
+    return 0;
+  }
+  let eff_cap = cap_us.max(base_us);
+  let shift_len = attempt.min(63);
+  let shifted = 1_u64
     .checked_shl(shift_len)
-    .unwrap_or(cfg.cap_us)
-    .min(cfg.cap_us)
-    .max(1);
-  fastrand::u64(0..ceiling)
+    .and_then(|mul| base_us.checked_mul(mul))
+    .unwrap_or(eff_cap);
+  let ceiling = shifted.min(eff_cap);
+  let floor = (ceiling / 2).max(base_us);
+  let span = ceiling.saturating_sub(floor).saturating_add(1);
+  let mixed = splitmix64(seed ^ u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+  floor.saturating_add(mixed % span)
 }
 
 /// Stateful exponential-backoff sequence with an attempt counter.
@@ -154,6 +223,15 @@ impl BackoffState {
   #[inline]
   pub fn next_delay(&mut self) -> Duration {
     let delay = self.cfg.delay(self.attempt);
+    self.attempt = self.attempt.saturating_add(1);
+    delay
+  }
+
+  /// Draws an equal-jittered delay in `[max(ceiling / 2, base_us), ceiling]`
+  /// and advances the attempt counter.
+  #[inline]
+  pub fn next_equal_jitter(&mut self) -> Duration {
+    let delay = self.cfg.equal_jitter_delay(self.attempt);
     self.attempt = self.attempt.saturating_add(1);
     delay
   }

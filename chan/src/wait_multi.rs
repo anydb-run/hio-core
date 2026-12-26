@@ -29,6 +29,8 @@ const MW_WAIT_BIT: u8 = 1 << 0;
 const MW_SEL_BIT: u8 = 1 << 1;
 const MW_CLOSED_BIT: u8 = 1 << 2;
 const MW_UI_BIT: u8 = 1 << 3;
+/// Mirrored from `ChanShared::close_rx_and_drain` when the last receiver drops.
+const MW_RX_CLOSED_BIT: u8 = 1 << 4;
 /// Any bit that can require a wake: waiter, selector, or UI gate.
 const MW_ANY_WAIT: u8 = MW_WAIT_BIT | MW_SEL_BIT | MW_UI_BIT;
 
@@ -38,6 +40,7 @@ struct MultiWaitInner {
   /// Blocking waiters in arrival order; nodes stay pinned on their own stacks.
   block_li: IntrusiveList<BlockNode>,
   closed: bool,
+  rx_closed: bool,
   sel_li: Vec<SelHandle>,
   /// `true` while a bound selector is armed and no sender found it awake.
   sel_armed: bool,
@@ -51,6 +54,7 @@ impl MultiWaitInner {
       async_li: IntrusiveList::new(),
       block_li: IntrusiveList::new(),
       closed: false,
+      rx_closed: false,
       sel_li: Vec::new(),
       sel_armed: false,
       #[cfg(feature = "rt")]
@@ -75,6 +79,9 @@ impl MultiWaitInner {
     }
     if self.closed {
       s |= MW_CLOSED_BIT;
+    }
+    if self.rx_closed {
+      s |= MW_RX_CLOSED_BIT;
     }
     #[cfg(feature = "rt")]
     if self.ui_hook.is_some() {
@@ -394,30 +401,37 @@ impl WaitReg for MultiWait {
     !was_linked && node.status() == NODE_WOKEN
   }
 
-  unsafe fn reg_blocking(&self, node: &BlockNode) -> bool {
-    let node_ptr = ptr::from_ref(node).cast_mut();
+  type BlockSlot = BlockNode;
+
+  #[inline]
+  fn new_block_slot() -> BlockNode {
+    BlockNode::new()
+  }
+
+  unsafe fn reg_blocking(&self, slot: &BlockNode) -> bool {
+    let node_ptr = ptr::from_ref(slot).cast_mut();
     let mut guard = self.inner.lock();
     if guard.closed {
       return false;
     }
-    node.reset();
-    // SAFETY: the mutex is held and `node` stays pinned until `finish_blocking`.
+    slot.reset();
+    // SAFETY: the mutex is held and `slot` stays pinned until `finish_blocking`.
     unsafe { guard.block_li.push_back(NonNull::new_unchecked(node_ptr)) };
     self.publish_state(guard.compute_state());
     true
   }
 
-  unsafe fn park_blocking(&self, node: &BlockNode, timeout: Option<Duration>) {
+  unsafe fn park_blocking(&self, slot: &BlockNode, timeout: Option<Duration>) {
     match timeout {
       None => {
-        while !node.woken() {
+        while !slot.woken() {
           thread::park();
         }
       }
       Some(dur) => {
         let deadline = deadline_after(Instant::now(), dur);
         loop {
-          if node.woken() {
+          if slot.woken() {
             return;
           }
           let now = Instant::now();
@@ -430,45 +444,20 @@ impl WaitReg for MultiWait {
     }
   }
 
-  unsafe fn finish_blocking(&self, node: &BlockNode) -> bool {
-    if node.woken() {
+  unsafe fn finish_blocking(&self, slot: &BlockNode) -> bool {
+    if slot.woken() {
       // The waker copied our thread handle out under the mutex before publishing
       // this state, so the node is free to unwind without another lock.
       return true;
     }
-    let node_ptr = ptr::from_ref(node).cast_mut();
+    let node_ptr = ptr::from_ref(slot).cast_mut();
     let mut guard = self.inner.lock();
-    // SAFETY: the mutex is held and `node` is pinned by the caller.
+    // SAFETY: the mutex is held and `slot` is pinned by the caller.
     let removed = unsafe { guard.block_li.remove(NonNull::new_unchecked(node_ptr)) };
     self.publish_state(guard.compute_state());
     // A node missing from the list was taken by a waker before it could publish
     // `BLOCK_WOKEN`; that wake is still ours to pass on.
     !removed
-  }
-
-  type BlockSlot = BlockNode;
-
-  #[inline]
-  fn new_block_slot() -> BlockNode {
-    BlockNode::new()
-  }
-
-  #[inline]
-  unsafe fn reg_blocking_slot(&self, slot: &BlockNode) -> bool {
-    // SAFETY: forwarded from this method's contract.
-    unsafe { self.reg_blocking(slot) }
-  }
-
-  #[inline]
-  unsafe fn park_blocking_slot(&self, slot: &BlockNode, timeout: Option<Duration>) {
-    // SAFETY: forwarded from this method's contract.
-    unsafe { self.park_blocking(slot, timeout) }
-  }
-
-  #[inline]
-  unsafe fn finish_blocking_slot(&self, slot: &BlockNode) -> bool {
-    // SAFETY: forwarded from this method's contract.
-    unsafe { self.finish_blocking(slot) }
   }
 
   const TRACK_WAITER: bool = true;
@@ -540,6 +529,58 @@ impl WaitReg for MultiWait {
     if (fast & MW_ANY_WAIT) != 0 {
       self.wake_many(cnt);
     }
+  }
+
+  #[inline]
+  fn mark_rx_closed(&self) {
+    let mut guard = self.inner.lock();
+    guard.rx_closed = true;
+    self.publish_state(guard.compute_state());
+  }
+
+  #[inline]
+  fn is_rx_closed(&self) -> bool {
+    (self.state.st.load(Ordering::Acquire) & MW_RX_CLOSED_BIT) != 0
+  }
+
+  #[inline]
+  fn try_wake_one_pub(&self) -> (Option<bool>, bool) {
+    let fast = probe_wait_u8(self.state.local, self.state.sc, &self.state.st);
+    let wake = if (fast & MW_ANY_WAIT) != 0 {
+      self.wake_one_with(fast)
+    } else {
+      None
+    };
+    (wake, (fast & MW_RX_CLOSED_BIT) != 0)
+  }
+
+  #[inline]
+  fn try_wake_one_after_rmw_pub(&self) -> (Option<bool>, bool) {
+    let fast = probe_wait_u8_after_rmw(self.state.local, self.state.sc, &self.state.st);
+    let wake = if (fast & MW_ANY_WAIT) != 0 {
+      self.wake_one_with(fast)
+    } else {
+      None
+    };
+    (wake, (fast & MW_RX_CLOSED_BIT) != 0)
+  }
+
+  #[inline]
+  fn try_wake_many_pub(&self, cnt: usize) -> bool {
+    let fast = probe_wait_u8(self.state.local, self.state.sc, &self.state.st);
+    if (fast & MW_ANY_WAIT) != 0 {
+      self.wake_many(cnt);
+    }
+    (fast & MW_RX_CLOSED_BIT) != 0
+  }
+
+  #[inline]
+  fn try_wake_many_after_rmw_pub(&self, cnt: usize) -> bool {
+    let fast = probe_wait_u8_after_rmw(self.state.local, self.state.sc, &self.state.st);
+    if (fast & MW_ANY_WAIT) != 0 {
+      self.wake_many(cnt);
+    }
+    (fast & MW_RX_CLOSED_BIT) != 0
   }
 
   fn add_sel(&self, sel: SelHandle) -> bool {

@@ -2,7 +2,7 @@
 
 use core::{
   pin::pin,
-  sync::atomic::{AtomicUsize, Ordering},
+  sync::atomic::{AtomicBool, AtomicUsize, Ordering},
   task::{Context, Poll, Waker},
 };
 use std::{sync::Arc, task::Wake};
@@ -24,11 +24,14 @@ impl Wake for CountWaker {
   }
 }
 
-struct ReentrantProbe(Arc<MultiWait>, AtomicUsize);
+struct ReentrantProbe {
+  mw: Arc<MultiWait>,
+  woken: AtomicBool,
+}
 
 impl Wake for ReentrantProbe {
   fn wake(self: Arc<Self>) {
-    self.1.fetch_add(1, Ordering::Relaxed);
+    self.woken.store(true, Ordering::Release);
   }
 }
 
@@ -36,37 +39,34 @@ impl Drop for ReentrantProbe {
   fn drop(&mut self) {
     // Re-entering `MultiWait::wake_one` inside `Waker::drop` would deadlock if
     // the replaced handle were dropped while `MultiWait`'s mutex was held.
-    let _ = self.0.wake_one();
+    let _ = self.mw.wake_one();
   }
 }
 
 fn reentrant_waker(mw: Arc<MultiWait>) -> Waker {
-  Waker::from(Arc::new(ReentrantProbe(mw, AtomicUsize::new(0))))
+  Waker::from(Arc::new(ReentrantProbe {
+    mw,
+    woken: AtomicBool::new(false),
+  }))
 }
 
 #[test]
-fn replacing_an_async_waker_drops_the_old_handle_outside_the_lock() {
-  let mw = Arc::new(MultiWait::new());
-  let node = MultiWait::new_async_node();
-  let a = reentrant_waker(Arc::clone(&mw));
-  // SAFETY: `node` stays pinned on this stack for the whole test.
-  unsafe {
-    assert!(mw.reg_async(&node, &a));
-    assert!(mw.reg_async(&node, Waker::noop()));
-    let _ = mw.cancel_async(&node);
-  }
-}
-
-#[test]
-fn replacing_an_edge_async_waker_drops_the_old_handle_outside_the_lock() {
-  let mw = Arc::new(MultiWait::new());
-  let node = MultiWait::new_async_node();
-  let a = reentrant_waker(Arc::clone(&mw));
-  // SAFETY: `node` stays pinned on this stack for the whole test.
-  unsafe {
-    assert!(mw.reg_async_edge(&node, &a));
-    assert!(mw.reg_async_edge(&node, Waker::noop()));
-    let _ = mw.cancel_async(&node);
+fn replacing_async_wakers_drops_old_handles_outside_the_lock() {
+  for use_edge in [false, true] {
+    let mw = Arc::new(MultiWait::new());
+    let node = MultiWait::new_async_node();
+    let a = reentrant_waker(Arc::clone(&mw));
+    // SAFETY: `node` stays pinned on this stack for the whole test.
+    unsafe {
+      if use_edge {
+        assert!(mw.reg_async_edge(&node, &a));
+        assert!(mw.reg_async_edge(&node, Waker::noop()));
+      } else {
+        assert!(mw.reg_async(&node, &a));
+        assert!(mw.reg_async(&node, Waker::noop()));
+      }
+      let _ = mw.cancel_async(&node);
+    }
   }
 }
 

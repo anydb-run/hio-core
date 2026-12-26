@@ -128,8 +128,8 @@ fn oneshot_send_races_blocking_receive_flavors() {
     };
     drop(got);
     sender.join().expect("sender");
-    // The kernel is gone: later probes stay stable instead of touching it.
-    assert_eq!(rx.try_recv().err(), Some(TryRecvErr::Empty));
+    // The kernel is gone: later probes stay closed consistently.
+    assert_eq!(rx.try_recv().err(), Some(TryRecvErr::Closed));
     assert_eq!(dropped.load(Ordering::Acquire), round + 1);
   }
 }

@@ -9,11 +9,11 @@ use core::{
   task::{Context, Poll, Waker},
   time::Duration,
 };
-use std::{pin::pin, sync::Arc, task::Wake, thread};
+use std::{pin::pin, sync::Arc, task::Wake, thread, time::Instant};
 
 use hio_chan::{
   Select, SelectMode, mpsc,
-  wait::{BlockNode, SingleWait, WaitReg},
+  wait::{SingleWait, WaitReg},
 };
 
 struct CountWaker(AtomicUsize);
@@ -42,12 +42,12 @@ fn blocking_registration_works_cleanly_after_async_wake() {
     assert!(reg.cancel_async(&()));
     assert!(!reg.has_waiter());
 
-    let block = BlockNode::new();
-    assert!(reg.reg_blocking(&block));
+    SingleWait::new_block_slot();
+    assert!(reg.reg_blocking(&()));
     assert!(reg.has_waiter());
     let _ = reg.wake_one();
     assert!(!reg.has_waiter());
-    assert!(reg.finish_blocking(&block));
+    assert!(reg.finish_blocking(&()));
   }
 }
 
@@ -93,35 +93,57 @@ fn single_wait_blocking_rounds_do_not_interfere_with_futex_wake() {
     }
   });
 
-  let node = BlockNode::new();
+  SingleWait::new_block_slot();
   for _ in 0..rounds {
-    // SAFETY: `node` stays pinned on this frame across register, park, and finish.
+    // SAFETY: `slot` stays pinned on this frame across register, park, and finish.
     unsafe {
-      assert!(reg.reg_blocking(&node));
-      reg.park_blocking(&node, Some(Duration::from_micros(50)));
-      let _ = reg.finish_blocking(&node);
+      assert!(reg.reg_blocking(&()));
+      reg.park_blocking(&(), Some(Duration::from_micros(50)));
+      let _ = reg.finish_blocking(&());
     }
   }
   stop.store(true, Ordering::Release);
   waker.join().expect("waker");
 
-  // Verify the registry remains healthy and blocks until explicitly woken.
+  // No stale wake token may survive into an unwoken round after racing rounds.
+  // SAFETY: `slot` stays pinned on this frame across register, park, and finish.
+  unsafe {
+    let before = Instant::now();
+    assert!(reg.reg_blocking(&()));
+    reg.park_blocking(&(), Some(Duration::from_millis(20)));
+    assert!(!reg.finish_blocking(&()), "unwoken round saw stale wake");
+    if !cfg!(miri) {
+      assert!(
+        before.elapsed() >= Duration::from_millis(12),
+        "unwoken futex sleep returned prematurely: {:?}",
+        before.elapsed()
+      );
+    }
+  }
+
+  // Verify the registry blocks until explicitly woken after entering futex sleep.
   let reg2 = Arc::clone(&reg);
   let armed = Arc::new(AtomicBool::new(false));
   let armed2 = Arc::clone(&armed);
   let waiter = thread::spawn(move || {
-    let node = BlockNode::new();
-    // SAFETY: `node` stays pinned on this frame.
+    SingleWait::new_block_slot();
+    // SAFETY: `slot` stays pinned on this frame.
     unsafe {
-      assert!(reg2.reg_blocking(&node));
+      assert!(reg2.reg_blocking(&()));
       armed2.store(true, Ordering::Release);
-      reg2.park_blocking(&node, Some(Duration::from_secs(5)));
-      assert!(reg2.finish_blocking(&node));
+      reg2.park_blocking(&(), Some(Duration::from_secs(5)));
+      assert!(reg2.finish_blocking(&()));
     }
   });
   while !armed.load(Ordering::Acquire) {
     thread::yield_now();
   }
-  let _ = reg.wake_one();
+  if !cfg!(miri) {
+    thread::sleep(Duration::from_millis(5));
+  }
+  assert!(
+    reg.wake_one().is_some(),
+    "parked blocking waiter missed wake"
+  );
   waiter.join().expect("waiter");
 }

@@ -9,9 +9,13 @@ use core::{
   cell::Cell,
   sync::atomic::{AtomicUsize, Ordering},
 };
-use std::{rc::Rc, sync::Arc, thread};
+use std::{
+  rc::Rc,
+  sync::{Arc, Barrier},
+  thread,
+};
 
-use hio_chan::{Select, SelectMode, WaitGroup, mpsc, oneshot};
+use hio_chan::{Select, SelectMode, WaitGroup, error::TryRecvErr, mpsc, oneshot, spsc};
 use hio_exec::{Executor, UiWakeBridge};
 use hio_mock::MockPlatform;
 use hio_trait::{DriverCfg, Platform, UiWakeAdapter};
@@ -164,11 +168,57 @@ fn oneshot_bind_ui_wake_after_send_releases_cold() {
   let (tx, mut rx) = oneshot::channel::<usize>();
   tx.send(42).expect("send before bind");
   let _gate = rx.bind_ui_wake(ui.clone());
-  assert_eq!(ui.get(), 0);
+  assert_eq!(ui.get(), 1);
   assert_eq!(rx.try_recv(), Ok(42));
 
   let (tx_drop, rx_drop) = oneshot::channel::<usize>();
   tx_drop.send(99).expect("send before bind drop");
-  let _gate_drop = rx_drop.bind_ui_wake(ui);
+  let _gate_drop = rx_drop.bind_ui_wake(ui.clone());
+  assert_eq!(ui.get(), 2);
   drop(rx_drop);
+}
+
+#[test]
+fn oneshot_bind_ui_wake_races_send_and_drop() {
+  let rounds = if cfg!(miri) { 60usize } else { 10_000usize };
+  let (req_tx, req_rx) = spsc::bounded_block::<(usize, oneshot::OneshotTx<usize>)>(1);
+  let barrier = Arc::new(Barrier::new(2));
+  let b_worker = Arc::clone(&barrier);
+  let worker = thread::spawn(move || {
+    while let Ok((round, tx)) = req_rx.recv() {
+      b_worker.wait();
+      if round % 2 == 0 {
+        let _ = tx.send(round);
+      } else {
+        drop(tx);
+      }
+    }
+  });
+
+  for round in 0..rounds {
+    let ui = CountingUi::new();
+    let (tx, mut rx) = oneshot::channel::<usize>();
+    assert!(
+      req_tx.try_send((round, tx)).is_ok(),
+      "round {round}: failed to hand tx to worker"
+    );
+    barrier.wait();
+    let _gate = rx.bind_ui_wake(ui.clone());
+    // Spin briefly only when `bind_ui_wake` armed before `tx` exited.
+    while ui.get() == 0 {
+      thread::yield_now();
+    }
+    assert_eq!(
+      ui.get(),
+      1,
+      "round {round}: UiWakeAdapter must fire exactly once"
+    );
+    if round % 2 == 0 {
+      assert_eq!(rx.try_recv(), Ok(round));
+    } else {
+      assert_eq!(rx.try_recv(), Err(TryRecvErr::Closed));
+    }
+  }
+  drop(req_tx);
+  assert!(worker.join().is_ok(), "worker panicked");
 }

@@ -165,8 +165,8 @@ fn send_slow<F: Flavor>(
       return Err(SendTimeoutErr::Timeout(item));
     }
     let node_ref = node_slot.get_or_insert_with(F::TxReg::new_block_slot);
-    // SAFETY: `node_slot` stays pinned on this frame until `finish_blocking_slot` returns.
-    if !unsafe { shared.tx_wait.reg_blocking_slot(node_ref) } {
+    // SAFETY: `node_slot` stays pinned on this frame until `finish_blocking` returns.
+    if !unsafe { shared.tx_wait.reg_blocking(node_ref) } {
       return Err(SendTimeoutErr::Closed(item));
     }
     // Close the Dekker edge: publish the registration, then flush every
@@ -177,7 +177,7 @@ fn send_slow<F: Flavor>(
 
     if shared.is_tx_closed() {
       // SAFETY: `node_ref` is still pinned on this frame.
-      let _ = unsafe { shared.tx_wait.finish_blocking_slot(node_ref) };
+      let _ = unsafe { shared.tx_wait.finish_blocking(node_ref) };
       return Err(SendTimeoutErr::Closed(item));
     }
 
@@ -185,7 +185,7 @@ fn send_slow<F: Flavor>(
     match unsafe { shared.inner.queue().try_push(item) } {
       Ok(()) => {
         // SAFETY: `node_ref` is still pinned on this frame.
-        let was_woken = unsafe { shared.tx_wait.finish_blocking_slot(node_ref) };
+        let was_woken = unsafe { shared.tx_wait.finish_blocking(node_ref) };
         shared.relay_send_baton(was_woken);
         shared.on_send_published();
         return Ok(());
@@ -200,7 +200,7 @@ fn send_slow<F: Flavor>(
         if now >= dl {
           // Unlinks the slot and baton-passes if a wake raced right before the deadline.
           // SAFETY: `node_ref` is still pinned on this frame.
-          let was_woken = unsafe { shared.tx_wait.finish_blocking_slot(node_ref) };
+          let was_woken = unsafe { shared.tx_wait.finish_blocking(node_ref) };
           shared.relay_send_baton(was_woken);
           return Err(SendTimeoutErr::Timeout(item));
         }
@@ -209,9 +209,9 @@ fn send_slow<F: Flavor>(
     };
 
     // SAFETY: `node_ref` stays pinned across the park and the finish below.
-    unsafe { shared.tx_wait.park_blocking_slot(node_ref, rem) };
+    unsafe { shared.tx_wait.park_blocking(node_ref, rem) };
     // SAFETY: `node_ref` is still pinned on this frame.
-    let was_woken = unsafe { shared.tx_wait.finish_blocking_slot(node_ref) };
+    let was_woken = unsafe { shared.tx_wait.finish_blocking(node_ref) };
     if shared.is_tx_closed() {
       shared.relay_send_baton(was_woken);
       return Err(SendTimeoutErr::Closed(item));

@@ -77,7 +77,15 @@ impl OneshotWaker for Waker {
 }
 
 /// Zero-cost extension hook for optional kernel recycling and UI wake sidecars.
-pub trait OneshotExt<T: Send, W: OneshotWaker>: Send + Sync + Sized {
+///
+/// # Safety
+///
+/// Implementations must guarantee that when `Self::HAS_EXT` is `false`, `Self`
+/// requires neither `Drop` nor custom [`OneshotExt::release`] cleanup; and when
+/// `Self::HAS_EXT` is `true` and [`oneshot_from_kernel`] was invoked with
+/// `cold == false`, `ext` stays in an empty state needing neither `Drop` nor
+/// [`OneshotExt::release`] as long as `OS_COLD` remains clear.
+pub unsafe trait OneshotExt<T: Send, W: OneshotWaker>: Send + Sync + Sized {
   /// Whether this extension can hold cold sidecar state (`false` for `()`).
   const HAS_EXT: bool = false;
   /// UI wake adapter token taken under `OS_LOCK` and dispatched after unlock.
@@ -108,7 +116,8 @@ pub trait OneshotExt<T: Send, W: OneshotWaker>: Send + Sync + Sized {
   }
 }
 
-impl<T: Send, W: OneshotWaker> OneshotExt<T, W> for () {
+// SAFETY: `()` holds no state, requires no drop, and needs no custom release.
+unsafe impl<T: Send, W: OneshotWaker> OneshotExt<T, W> for () {
   type UiWake = ();
 }
 
@@ -353,11 +362,13 @@ impl<T: Send, W: OneshotWaker, E: OneshotExt<T, W>> OneshotKernel<T, W, E> {
     } else {
       None
     };
-    kernel.unlock_plain();
+    let post = kernel
+      .state
+      .fetch_and(!(OS_LOCK | OS_ASYNC_WAIT), Ordering::AcqRel);
     if let Some(waker) = waker {
       waker.wake();
     }
-    exit_rx_or_release(inner, cur);
+    exit_rx_or_release(inner, post & !(OS_LOCK | OS_ASYNC_WAIT));
   }
 }
 
@@ -561,7 +572,7 @@ pub fn oneshot<T: Send>() -> (OneshotTx<T>, OneshotRx<T>) {
 pub enum TryRecvErr {
   /// No value and no cancellation yet.
   Empty,
-  /// The sender cancelled or dropped without a value.
+  /// The handoff already completed (value consumed, or sender exited without a value).
   Closed,
 }
 

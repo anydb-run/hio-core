@@ -565,14 +565,14 @@ impl SelState {
       barrier::heavy_barrier();
     }
     if recheck_fn() {
-      self.disarm_async();
-      return true;
+      return self.disarm_async();
     }
     false
   }
 
-  /// Clears async wait registration when select future completes or drops.
-  pub fn disarm_async(&self) {
+  /// Clears async wait registration when select future completes or drops,
+  /// returning `true` when this call cancelled an unfired waker.
+  pub fn disarm_async(&self) -> bool {
     #[cfg(feature = "spin-stats")]
     record_sel_cancel_async();
     let old = {
@@ -583,6 +583,7 @@ impl SelState {
           .compare_exchange(WAIT_ASYNC, WAIT_IDLE, Ordering::AcqRel, Ordering::Relaxed);
       guard.take()
     };
+    let cancelled = old.is_some();
     drop(old);
     #[cfg(feature = "rt")]
     if self.has_ui.load(Ordering::Acquire)
@@ -590,6 +591,7 @@ impl SelState {
     {
       hook.reset_idle();
     }
+    cancelled
   }
 
   /// Binds a UI wake hook onto this selector (`#[cfg(feature = "rt")]`).

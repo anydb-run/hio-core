@@ -85,6 +85,12 @@ impl<F: FlavorSelect> Multiplex<F> {
     }
   }
 
+  /// Returns the readiness bitmap and wait state shared by every attached stream.
+  #[inline]
+  pub fn state(&self) -> &Arc<SelState> {
+    &self.state
+  }
+
   /// Creates, binds, and attaches a new bounded stream with per-turn drain weight `weight`.
   fn try_attach_stream(
     &mut self,

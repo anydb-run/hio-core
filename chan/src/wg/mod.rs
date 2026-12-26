@@ -31,9 +31,14 @@ use crate::{
 type WgMutex<T> = parking_lot::Mutex<T>;
 
 #[cfg(miri)]
+use core::ops::{Deref, DerefMut};
+#[cfg(miri)]
+use core::{cell::UnsafeCell, hint::spin_loop, sync::atomic::AtomicBool};
+
+#[cfg(miri)]
 struct WgMutex<T> {
-  locked: core::sync::atomic::AtomicBool,
-  value: core::cell::UnsafeCell<T>,
+  locked: AtomicBool,
+  value: UnsafeCell<T>,
 }
 
 #[cfg(miri)]
@@ -45,8 +50,8 @@ impl<T> WgMutex<T> {
   #[inline]
   const fn new(value: T) -> Self {
     Self {
-      locked: core::sync::atomic::AtomicBool::new(false),
-      value: core::cell::UnsafeCell::new(value),
+      locked: AtomicBool::new(false),
+      value: UnsafeCell::new(value),
     }
   }
 
@@ -57,7 +62,7 @@ impl<T> WgMutex<T> {
       .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
       .is_err()
     {
-      core::hint::spin_loop();
+      spin_loop();
     }
     WgGuard { owner: self }
   }
@@ -80,7 +85,7 @@ impl<T> Deref for WgGuard<'_, T> {
 }
 
 #[cfg(miri)]
-impl<T> core::ops::DerefMut for WgGuard<'_, T> {
+impl<T> DerefMut for WgGuard<'_, T> {
   #[inline]
   fn deref_mut(&mut self) -> &mut T {
     // SAFETY: the guard holds the spin lock, so this is the only borrow.

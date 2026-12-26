@@ -138,8 +138,8 @@ fn oneshot_all_orderings_drop_count_and_pool_reuse() {
     rx9.recv_timeout(Duration::from_secs(1)).err(),
     Some(RecvTimeoutErr::Closed)
   );
-  // `try_recv` keeps mapping the taken value to `Empty`, as documented.
-  assert_eq!(rx9.try_recv().err(), Some(TryRecvErr::Empty));
+  // `try_recv` keeps mapping the taken value to `Closed` as well.
+  assert_eq!(rx9.try_recv().err(), Some(TryRecvErr::Closed));
 }
 
 #[test]

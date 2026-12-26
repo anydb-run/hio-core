@@ -56,13 +56,13 @@ fn single_wait_blocking_async_and_close_race() {
   let ready = Arc::new(AtomicBool::new(false));
   let ready_c = Arc::clone(&ready);
   let h = thread::spawn(move || {
-    let node = BlockNode::new();
-    // SAFETY: `node` stays pinned on this frame across register, park and finish.
+    SingleWait::new_block_slot();
+    // SAFETY: `slot` stays pinned on this frame across register, park and finish.
     unsafe {
-      if reg_c.reg_blocking(&node) {
+      if reg_c.reg_blocking(&()) {
         ready_c.store(true, Ordering::Release);
-        reg_c.park_blocking(&node, Some(Duration::from_millis(200)));
-        let _ = reg_c.finish_blocking(&node);
+        reg_c.park_blocking(&(), Some(Duration::from_millis(200)));
+        let _ = reg_c.finish_blocking(&());
       }
     }
   });
