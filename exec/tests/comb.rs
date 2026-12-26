@@ -4,7 +4,7 @@ use core::{
   future::Future,
   mem, pin as core_pin,
   pin::Pin,
-  task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+  task::{Context, Poll, Waker},
 };
 use std::{
   cell::{Cell, RefCell},
@@ -67,117 +67,68 @@ impl<T> Drop for Probe<T> {
 
 #[test]
 fn join_never_repolls_a_ready_arm() {
-  let a = Probe::new(7u8, 0);
-  let b = Probe::new(9u16, 2);
-  let a_poll = a.poll_cnt();
-  let b_poll = b.poll_cnt();
-
+  let (a, b) = (Probe::new(7u8, 0), Probe::new(9u16, 2));
+  let (ap, bp) = (a.poll_cnt(), b.poll_cnt());
   assert_eq!(block_on(join(a, b)), (7, 9));
-  assert_eq!(a_poll.get(), 1, "the ready arm is polled exactly once");
-  assert_eq!(b_poll.get(), 3, "the pending arm polls until ready");
+  assert_eq!((ap.get(), bp.get()), (1, 3));
 }
 
 #[test]
 fn join_cancelled_drops_both() {
-  let a = Probe::new(1u8, 10);
-  let b = Probe::new(2u8, 10);
-  let a_drop = a.drop_cnt();
-  let b_drop = b.drop_cnt();
-
+  let (a, b) = (Probe::new(1u8, 10), Probe::new(2u8, 10));
+  let (ad, bd) = (a.drop_cnt(), b.drop_cnt());
   {
     let mut fut = core_pin::pin!(join(a, b));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(fut.as_mut().poll(&mut cx).is_pending());
   }
-
-  assert_eq!(a_drop.get(), 1, "cancelling join must drop the left arm");
-  assert_eq!(b_drop.get(), 1, "cancelling join must drop the right arm");
+  assert_eq!((ad.get(), bd.get()), (1, 1));
 }
 
 #[test]
 fn try_join_returns_in_order_and_stops_polling_ready_arm() {
-  let a = Probe::new(Ok::<u8, &'static str>(3), 2);
-  let b = Probe::new(Ok::<u16, &'static str>(4), 0);
-  let a_poll = a.poll_cnt();
-  let b_poll = b.poll_cnt();
-
+  let (a, b) = (
+    Probe::new(Ok::<u8, &'static str>(3), 2),
+    Probe::new(Ok::<u16, &'static str>(4), 0),
+  );
+  let (ap, bp) = (a.poll_cnt(), b.poll_cnt());
   assert_eq!(block_on(try_join(a, b)), Ok((3, 4)));
-  assert_eq!(a_poll.get(), 3);
-  assert_eq!(b_poll.get(), 1, "a ready arm is not polled again");
+  assert_eq!((ap.get(), bp.get()), (3, 1));
 }
 
 #[test]
 fn try_join_short_circuits_on_first_error_and_drops_sibling() {
-  let a = Probe::new(Err::<u8, &'static str>("left"), 0);
-  let b = Probe::new(Ok::<u16, &'static str>(9), 0);
-  let b_poll = b.poll_cnt();
-  let a_drop = a.drop_cnt();
-  let b_drop = b.drop_cnt();
-
-  assert_eq!(block_on(try_join(a, b)), Err("left"));
-  assert_eq!(
-    b_poll.get(),
-    0,
-    "the sibling must not be polled after an error"
+  let (a, b) = (
+    Probe::new(Err::<u8, &'static str>("left"), 0),
+    Probe::new(Ok::<u16, &'static str>(9), 0),
   );
-  assert_eq!(a_drop.get(), 1);
-  assert_eq!(b_drop.get(), 1, "the sibling must be dropped at once");
+  let (bp, ad, bd) = (b.poll_cnt(), a.drop_cnt(), b.drop_cnt());
+  assert_eq!(block_on(try_join(a, b)), Err("left"));
+  assert_eq!((bp.get(), ad.get(), bd.get()), (0, 1, 1));
 }
 
 #[test]
 fn select_left_wins_and_drops_right_without_polling_it() {
-  let a = Probe::new(11u8, 0);
-  let b = Probe::new(22u8, 0);
-  let b_poll = b.poll_cnt();
-  let a_drop = a.drop_cnt();
-  let b_drop = b.drop_cnt();
-
+  let (a, b) = (Probe::new(11u8, 0), Probe::new(22u8, 0));
+  let (bp, ad, bd) = (b.poll_cnt(), a.drop_cnt(), b.drop_cnt());
   assert_eq!(block_on(select(a, b)), Either::Left(11));
-  assert_eq!(
-    b_poll.get(),
-    0,
-    "a left-biased win never polls the right side"
-  );
-  assert_eq!(a_drop.get(), 1);
-  assert_eq!(
-    b_drop.get(),
-    1,
-    "the losing future is dropped before return"
-  );
+  assert_eq!((bp.get(), ad.get(), bd.get()), (0, 1, 1));
 }
 
 #[test]
 fn select_right_wins_and_drops_pending_left() {
-  let a = Probe::new(11u8, 5);
-  let b = Probe::new(22u8, 0);
-  let a_poll = a.poll_cnt();
-  let b_poll = b.poll_cnt();
-  let a_drop = a.drop_cnt();
-
+  let (a, b) = (Probe::new(11u8, 5), Probe::new(22u8, 0));
+  let (ap, bp, ad) = (a.poll_cnt(), b.poll_cnt(), a.drop_cnt());
   assert_eq!(block_on(select(a, b)), Either::Right(22));
-  assert_eq!(
-    a_poll.get(),
-    1,
-    "the left side is polled once before the right"
-  );
-  assert_eq!(b_poll.get(), 1);
-  assert_eq!(a_drop.get(), 1, "the pending loser is dropped immediately");
+  assert_eq!((ap.get(), bp.get(), ad.get()), (1, 1, 1));
 }
 
 #[test]
 fn select_returns_on_the_first_ready_poll() {
-  let a = Probe::new(1u8, 1);
-  let b = Probe::new(2u8, 3);
-  let a_poll = a.poll_cnt();
-  let b_poll = b.poll_cnt();
-
+  let (a, b) = (Probe::new(1u8, 1), Probe::new(2u8, 3));
+  let (ap, bp) = (a.poll_cnt(), b.poll_cnt());
   assert_eq!(block_on(select(a, b)), Either::Left(1));
-  assert_eq!(a_poll.get(), 2);
-  assert_eq!(
-    b_poll.get(),
-    1,
-    "the right side is not polled again once the left is ready"
-  );
+  assert_eq!((ap.get(), bp.get()), (2, 1));
 }
 
 /// Future probe tracking peak concurrent in-flight polls alongside poll and drop counts.
@@ -255,37 +206,35 @@ impl<T> Drop for WaveProbe<T> {
   }
 }
 
+type CountVec = Vec<Rc<Cell<usize>>>;
+type ProbeBatch<T> = (Vec<Probe<T>>, CountVec, CountVec);
+
+fn make_probes<T>(n: usize, mk: impl Fn(usize) -> (T, usize)) -> ProbeBatch<T> {
+  let (mut futs, mut polls, mut drops) = (
+    Vec::with_capacity(n),
+    Vec::with_capacity(n),
+    Vec::with_capacity(n),
+  );
+  for idx in 0..n {
+    let (val, pending) = mk(idx);
+    let p = Probe::new(val, pending);
+    polls.push(p.poll_cnt());
+    drops.push(p.drop_cnt());
+    futs.push(p);
+  }
+  (futs, polls, drops)
+}
+
 #[test]
 fn join_all_empty_and_preserves_order_across_inline_and_overflow() {
   assert!(block_on(join_all(Vec::<Probe<u8>>::new())).is_empty());
 
   for n in [1_usize, 16, 17, 64] {
-    let mut polls = Vec::with_capacity(n);
-    let mut drops = Vec::with_capacity(n);
-    let mut expected_polls = Vec::with_capacity(n);
-    let mut futs = Vec::with_capacity(n);
-
+    let (futs, polls, drops) = make_probes(n, |idx| (idx, (n - 1 - idx) % 5));
+    assert_eq!(block_on(join_all(futs)), (0..n).collect::<Vec<_>>());
     for idx in 0..n {
-      // Stagger pending counts in reverse so later items finish earlier.
-      let pending = (n - 1 - idx) % 5;
-      let p = Probe::new(idx, pending);
-      polls.push(p.poll_cnt());
-      drops.push(p.drop_cnt());
-      expected_polls.push(pending + 1);
-      futs.push(p);
-    }
-
-    let got = block_on(join_all(futs));
-    let want: Vec<usize> = (0..n).collect();
-    assert_eq!(got, want, "join_all({n}) must preserve input order");
-
-    for idx in 0..n {
-      assert_eq!(
-        polls[idx].get(),
-        expected_polls[idx],
-        "slot {idx} of {n} must not be repolled after completion"
-      );
-      assert_eq!(drops[idx].get(), 1, "slot {idx} of {n} must drop once");
+      assert_eq!(polls[idx].get(), (n - 1 - idx) % 5 + 1);
+      assert_eq!(drops[idx].get(), 1);
     }
   }
 }
@@ -293,20 +242,14 @@ fn join_all_empty_and_preserves_order_across_inline_and_overflow() {
 #[test]
 fn join_all_cancelled_drops_all_inline_and_overflow() {
   for n in [16_usize, 24] {
-    let mut drops = Vec::with_capacity(n);
-    let mut futs = Vec::with_capacity(n);
-    for idx in 0..n {
-      let p = Probe::new(idx, 10);
-      drops.push(p.drop_cnt());
-      futs.push(p);
-    }
+    let (futs, _, drops) = make_probes(n, |idx| (idx, 10));
     {
       let mut fut = core_pin::pin!(join_all(futs));
       let mut cx = Context::from_waker(Waker::noop());
       assert!(fut.as_mut().poll(&mut cx).is_pending());
     }
-    for (idx, d) in drops.iter().enumerate() {
-      assert_eq!(d.get(), 1, "cancelled join_all must drop slot {idx} of {n}");
+    for d in drops {
+      assert_eq!(d.get(), 1);
     }
   }
 }
@@ -316,76 +259,68 @@ fn join_wave_bounds_concurrency_preserves_order_and_drops_on_cancel() {
   assert!(block_on(join_wave(Vec::<Probe<u8>>::new(), 4)).is_empty());
   assert!(block_on(join_wave(Vec::<Probe<u8>>::new(), 0)).is_empty());
 
-  // width = 0 clamps to 1 (strictly sequential).
-  let active = Rc::new(Cell::new(0_usize));
-  let peak = Rc::new(Cell::new(0_usize));
-  let mut futs = Vec::new();
-  for idx in 0..10_usize {
-    futs.push(WaveProbe::new(
-      idx,
-      idx % 3,
-      Rc::clone(&active),
-      Rc::clone(&peak),
-    ));
+  struct WaveBatch {
+    futs: Vec<WaveProbe<usize>>,
+    active: Rc<Cell<usize>>,
+    peak: Rc<Cell<usize>>,
+    polls: CountVec,
+    drops: CountVec,
   }
-  assert_eq!(block_on(join_wave(futs, 0)), (0..10).collect::<Vec<_>>());
-  assert_eq!(peak.get(), 1);
-  assert_eq!(active.get(), 0);
 
-  // Bounded inline wave (width = 4, total = 25) and overflow wave (width = 20, total = 40).
-  for (width, total) in [(4_usize, 25_usize), (20, 40)] {
-    let active = Rc::new(Cell::new(0_usize));
-    let peak = Rc::new(Cell::new(0_usize));
-    let mut polls = Vec::with_capacity(total);
-    let mut drops = Vec::with_capacity(total);
-    let mut expected_polls = Vec::with_capacity(total);
-    let mut futs = Vec::with_capacity(total);
-
-    for idx in 0..total {
-      let pending = (total - idx) % 4;
-      let p = WaveProbe::new(idx, pending, Rc::clone(&active), Rc::clone(&peak));
+  fn make_wave(n: usize, pending: impl Fn(usize) -> usize) -> WaveBatch {
+    let (active, peak) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+    let (mut futs, mut polls, mut drops) = (
+      Vec::with_capacity(n),
+      Vec::with_capacity(n),
+      Vec::with_capacity(n),
+    );
+    for idx in 0..n {
+      let p = WaveProbe::new(idx, pending(idx), Rc::clone(&active), Rc::clone(&peak));
       polls.push(p.poll_cnt());
       drops.push(p.drop_cnt());
-      expected_polls.push(pending + 1);
       futs.push(p);
     }
-
-    let got = block_on(join_wave(futs, width));
-    assert_eq!(got, (0..total).collect::<Vec<_>>());
-    assert!(peak.get() >= 1 && peak.get() <= width);
-    assert_eq!(active.get(), 0);
-    for idx in 0..total {
-      assert_eq!(polls[idx].get(), expected_polls[idx]);
-      assert_eq!(drops[idx].get(), 1);
+    WaveBatch {
+      futs,
+      active,
+      peak,
+      polls,
+      drops,
     }
   }
 
-  // Cancelling mid-wave drops all remaining futures and never polls unstarted tail.
-  let active = Rc::new(Cell::new(0_usize));
-  let peak = Rc::new(Cell::new(0_usize));
-  let mut polls = Vec::new();
-  let mut drops = Vec::new();
-  let mut futs = Vec::new();
-  for idx in 0..8_usize {
-    let p = WaveProbe::new(idx, 5, Rc::clone(&active), Rc::clone(&peak));
-    polls.push(p.poll_cnt());
-    drops.push(p.drop_cnt());
-    futs.push(p);
+  let w0 = make_wave(10, |i| i % 3);
+  assert_eq!(block_on(join_wave(w0.futs, 0)), (0..10).collect::<Vec<_>>());
+  assert_eq!((w0.peak.get(), w0.active.get()), (1, 0));
+
+  for (width, total) in [(4_usize, 25_usize), (20, 40)] {
+    let w = make_wave(total, |i| (total - i) % 4);
+    assert_eq!(
+      block_on(join_wave(w.futs, width)),
+      (0..total).collect::<Vec<_>>()
+    );
+    assert!(w.peak.get() >= 1 && w.peak.get() <= width && w.active.get() == 0);
+    for idx in 0..total {
+      assert_eq!(
+        (w.polls[idx].get(), w.drops[idx].get()),
+        ((total - idx) % 4 + 1, 1)
+      );
+    }
   }
+
+  let wc = make_wave(8, |_| 5);
   {
-    let mut fut = core_pin::pin!(join_wave(futs, 3));
+    let mut fut = core_pin::pin!(join_wave(wc.futs, 3));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(fut.as_mut().poll(&mut cx).is_pending());
-    assert_eq!(active.get(), 3);
+    assert_eq!(wc.active.get(), 3);
   }
-  assert_eq!(active.get(), 0);
+  assert_eq!(wc.active.get(), 0);
   for idx in 0..8 {
-    assert_eq!(drops[idx].get(), 1);
-    if idx < 3 {
-      assert_eq!(polls[idx].get(), 1);
-    } else {
-      assert_eq!(polls[idx].get(), 0);
-    }
+    assert_eq!(
+      (wc.drops[idx].get(), wc.polls[idx].get()),
+      (1, usize::from(idx < 3))
+    );
   }
 }
 
@@ -396,90 +331,248 @@ fn try_join_all_ok_and_short_circuit_drops_remaining() {
     Ok(Vec::new())
   );
 
-  // All Ok across inline (16) and overflow (24).
   for n in [1_usize, 16, 17, 24] {
-    let mut polls = Vec::with_capacity(n);
-    let mut drops = Vec::with_capacity(n);
-    let mut expected_polls = Vec::with_capacity(n);
-    let mut futs = Vec::with_capacity(n);
-
-    for idx in 0..n {
-      let pending = idx % 4;
-      let p = Probe::new(Ok::<usize, usize>(idx * 10), pending);
-      polls.push(p.poll_cnt());
-      drops.push(p.drop_cnt());
-      expected_polls.push(pending + 1);
-      futs.push(p);
-    }
-    let got = block_on(try_join_all(futs));
+    let (futs, polls, drops) = make_probes(n, |idx| (Ok::<usize, usize>(idx * 10), idx % 4));
     let want: Vec<usize> = (0..n).map(|i| i * 10).collect();
-    assert_eq!(got, Ok(want));
+    assert_eq!(block_on(try_join_all(futs)), Ok(want));
     for idx in 0..n {
-      assert_eq!(polls[idx].get(), expected_polls[idx]);
+      assert_eq!(polls[idx].get(), idx % 4 + 1);
       assert_eq!(drops[idx].get(), 1);
     }
   }
 
-  // First Err in an inline slot (5 of 24) and in an overflow slot (18 of 24)
-  // immediately drops every remaining slot without polling trailing arms.
   for err_idx in [5_usize, 18] {
-    let mut polls = Vec::with_capacity(24);
-    let mut drops = Vec::with_capacity(24);
-    let mut futs = Vec::with_capacity(24);
-    for idx in 0..24_usize {
-      let out = if idx == err_idx { Err(idx) } else { Ok(idx) };
-      let pending = if idx == err_idx { 0 } else { 3 };
-      let p = Probe::new(out, pending);
-      polls.push(p.poll_cnt());
-      drops.push(p.drop_cnt());
-      futs.push(p);
-    }
+    let (futs, polls, drops) = make_probes(24, |idx| {
+      if idx == err_idx {
+        (Err(idx), 0)
+      } else {
+        (Ok(idx), 3)
+      }
+    });
     assert_eq!(block_on(try_join_all(futs)), Err(err_idx));
     for idx in 0..24 {
-      assert_eq!(drops[idx].get(), 1, "slot {idx} must drop on early error");
-      if idx <= err_idx {
-        assert_eq!(polls[idx].get(), 1);
-      } else {
-        assert_eq!(
-          polls[idx].get(),
-          0,
-          "trailing slot {idx} must not poll after err"
-        );
-      }
+      assert_eq!(drops[idx].get(), 1);
+      assert_eq!(polls[idx].get(), usize::from(idx <= err_idx));
     }
   }
 }
 
-static RC_WAKE_VTABLE: RawWakerVTable =
-  RawWakerVTable::new(rc_clone, rc_wake, rc_wake_by_ref, rc_drop);
+mod cross_thread {
+  #![expect(
+    clippy::disallowed_types,
+    reason = "cross-thread Waker test requires Arc, AtomicBool, and AtomicUsize"
+  )]
+  #![expect(
+    clippy::disallowed_methods,
+    reason = "cross-thread Waker test requires std::thread::spawn"
+  )]
 
-unsafe fn rc_clone(data: *const ()) -> RawWaker {
-  // SAFETY: `data` came from `Rc::into_raw` on `Cell<usize>` and stays valid until `rc_drop`.
-  unsafe { Rc::increment_strong_count(data.cast::<Cell<usize>>()) };
-  RawWaker::new(data, &RC_WAKE_VTABLE)
-}
+  use core::{
+    future::Future,
+    iter::once,
+    pin::{Pin, pin},
+    task::{Context, Poll, Waker},
+  };
+  use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::{
+      Arc,
+      atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    task::Wake,
+    thread::{self, JoinHandle, Thread},
+    time::Duration,
+  };
 
-unsafe fn rc_wake(data: *const ()) {
-  // SAFETY: `wake` consumes one strong `Rc<Cell<usize>>` reference created by `Rc::into_raw`.
-  let hits = unsafe { Rc::from_raw(data.cast::<Cell<usize>>()) };
-  hits.set(hits.get() + 1);
-}
+  use super::{HugeHintIter, block_on, join_all, join_wave, try_join_all};
 
-unsafe fn rc_wake_by_ref(data: *const ()) {
-  // SAFETY: `wake_by_ref` borrows a live `Cell<usize>` owned by the active `Rc`.
-  let hits = unsafe { &*data.cast::<Cell<usize>>() };
-  hits.set(hits.get() + 1);
-}
+  pub(super) struct HitWake(AtomicUsize);
+  impl HitWake {
+    pub(super) fn hits(&self) -> usize {
+      self.0.load(Ordering::Relaxed)
+    }
+  }
+  impl Wake for HitWake {
+    fn wake(self: Arc<Self>) {
+      self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.0.fetch_add(1, Ordering::Relaxed);
+    }
+  }
 
-unsafe fn rc_drop(data: *const ()) {
-  // SAFETY: `drop` releases one strong `Rc<Cell<usize>>` reference created by `Rc::into_raw`.
-  drop(unsafe { Rc::from_raw(data.cast::<Cell<usize>>()) });
-}
+  pub(super) fn hit_waker() -> (Waker, Arc<HitWake>) {
+    let wake = Arc::new(HitWake(AtomicUsize::new(0)));
+    (Waker::from(Arc::clone(&wake)), wake)
+  }
 
-fn rc_waker(hits: &Rc<Cell<usize>>) -> Waker {
-  let cloned = Rc::clone(hits);
-  // SAFETY: `RC_WAKE_VTABLE` implements exact `Rc::into_raw` refcounting semantics.
-  unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(cloned).cast(), &RC_WAKE_VTABLE)) }
+  struct ThreadWake {
+    thread: Thread,
+    notified: AtomicBool,
+  }
+  impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+      self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+      self.notified.store(true, Ordering::Release);
+      self.thread.unpark();
+    }
+  }
+
+  fn block_sync<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let sig = Arc::new(ThreadWake {
+      thread: thread::current(),
+      notified: AtomicBool::new(false),
+    });
+    let waker = Waker::from(Arc::clone(&sig));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+      sig.notified.store(false, Ordering::Release);
+      if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+        return out;
+      }
+      while !sig.notified.load(Ordering::Acquire) {
+        thread::park_timeout(Duration::from_millis(50));
+      }
+    }
+  }
+
+  struct RemoteCtx {
+    threads: Rc<RefCell<Vec<JoinHandle<()>>>>,
+    wake_ops: Arc<AtomicUsize>,
+    gate: Option<Arc<AtomicBool>>,
+  }
+
+  struct RemoteFut<T> {
+    val: Option<T>,
+    ready: Arc<AtomicBool>,
+    started: bool,
+    gate: Option<Arc<AtomicBool>>,
+    threads: Rc<RefCell<Vec<JoinHandle<()>>>>,
+    wake_ops: Arc<AtomicUsize>,
+  }
+
+  impl<T> RemoteFut<T> {
+    fn new(val: T, ctx: &RemoteCtx) -> Self {
+      Self {
+        val: Some(val),
+        ready: Arc::new(AtomicBool::new(false)),
+        started: false,
+        gate: ctx.gate.clone(),
+        threads: Rc::clone(&ctx.threads),
+        wake_ops: Arc::clone(&ctx.wake_ops),
+      }
+    }
+  }
+
+  impl<T: Unpin> Future for RemoteFut<T> {
+    type Output = T;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+      let this = self.get_mut();
+      if this.ready.load(Ordering::Acquire)
+        && let Some(val) = this.val.take()
+      {
+        return Poll::Ready(val);
+      }
+      if !this.started {
+        this.started = true;
+        let (w, ready, gate, ops) = (
+          cx.waker().clone(),
+          Arc::clone(&this.ready),
+          this.gate.clone(),
+          Arc::clone(&this.wake_ops),
+        );
+        this.threads.borrow_mut().push(thread::spawn(move || {
+          if let Some(g) = gate {
+            while !g.load(Ordering::Acquire) {
+              thread::yield_now();
+            }
+          }
+          let w2 = w.clone();
+          w2.wake_by_ref();
+          drop(w2);
+          ready.store(true, Ordering::Release);
+          ops.fetch_add(1, Ordering::Relaxed);
+          w.wake();
+        }));
+      }
+      Poll::Pending
+    }
+  }
+
+  #[test]
+  fn ur5_01_cross_thread_waker_clone_wake_drop_and_delayed_wake() {
+    let mut ctx = RemoteCtx {
+      threads: Rc::new(RefCell::new(Vec::new())),
+      wake_ops: Arc::new(AtomicUsize::new(0)),
+      gate: None,
+    };
+    for round in 0..6_usize {
+      let n = 16_usize;
+      let f_all = (0..n).map(|i| RemoteFut::new(i + round, &ctx));
+      assert_eq!(
+        block_sync(join_all(f_all)),
+        (0..n).map(|i| i + round).collect::<Vec<_>>()
+      );
+      let f_wave = (0..n).map(|i| RemoteFut::new(i * 2, &ctx));
+      assert_eq!(
+        block_sync(join_wave(f_wave, 4)),
+        (0..n).map(|i| i * 2).collect::<Vec<_>>()
+      );
+      let f_try = (0..n).map(|i| RemoteFut::new(Ok::<usize, usize>(i + 10), &ctx));
+      assert_eq!(
+        block_sync(try_join_all(f_try)),
+        Ok((0..n).map(|i| i + 10).collect::<Vec<_>>())
+      );
+    }
+
+    // Delayed cross-thread wakes after try_join_all short-circuit and cancelled drop.
+    let err_ctx = RemoteCtx {
+      threads: Rc::clone(&ctx.threads),
+      wake_ops: Arc::clone(&ctx.wake_ops),
+      gate: None,
+    };
+    let gate = Arc::new(AtomicBool::new(false));
+    ctx.gate = Some(Arc::clone(&gate));
+    let slow_li = (0..4).map(|_| RemoteFut::new(Ok::<usize, usize>(1), &ctx));
+    let err_fut = RemoteFut::new(Err::<usize, usize>(99), &err_ctx);
+    assert_eq!(
+      block_sync(try_join_all(slow_li.chain(once(err_fut)))),
+      Err(99)
+    );
+    {
+      let cancelled: Vec<_> = (0..8).map(|_| RemoteFut::new(0_usize, &ctx)).collect();
+      let mut fut = pin!(join_all(cancelled));
+      let w = Waker::from(Arc::new(ThreadWake {
+        thread: thread::current(),
+        notified: AtomicBool::new(false),
+      }));
+      let mut poll_cx = Context::from_waker(&w);
+      assert!(fut.as_mut().poll(&mut poll_cx).is_pending());
+    }
+    gate.store(true, Ordering::Release);
+    for h in ctx.threads.borrow_mut().drain(..) {
+      let _ = h.join();
+    }
+    assert!(ctx.wake_ops.load(Ordering::Relaxed) >= 6 * 48 + 12);
+  }
+
+  #[test]
+  fn ur5_02_combinators_cap_inflated_size_hint_without_oom() {
+    let mk = || HugeHintIter {
+      next_val: 0,
+      limit: 5,
+    };
+    assert_eq!(block_on(join_wave(mk(), 2)), vec![0, 1, 2, 3, 4]);
+    assert_eq!(block_on(join_all(mk())), vec![0, 1, 2, 3, 4]);
+    let res = block_on(try_join_all(
+      mk().map(|f| async move { Ok::<usize, ()>(f.await) }),
+    ));
+    assert_eq!(res, Ok(vec![0, 1, 2, 3, 4]));
+  }
 }
 
 struct ManualSlotCtrl {
@@ -490,28 +583,23 @@ struct ManualSlotCtrl {
 
 struct ManualSlotFut<T> {
   value: Option<T>,
-  ready: Rc<Cell<bool>>,
-  waker: Rc<RefCell<Option<Waker>>>,
-  poll_cnt: Rc<Cell<usize>>,
+  ctrl: Rc<ManualSlotCtrl>,
 }
 
 impl<T> ManualSlotFut<T> {
-  fn new(value: T) -> (Self, ManualSlotCtrl) {
-    let ready = Rc::new(Cell::new(false));
-    let waker = Rc::new(RefCell::new(None));
-    let poll_cnt = Rc::new(Cell::new(0));
-    let fut = Self {
-      value: Some(value),
-      ready: Rc::clone(&ready),
-      waker: Rc::clone(&waker),
-      poll_cnt: Rc::clone(&poll_cnt),
-    };
-    let ctrl = ManualSlotCtrl {
-      ready,
-      waker,
-      poll_cnt,
-    };
-    (fut, ctrl)
+  fn new(value: T) -> (Self, Rc<ManualSlotCtrl>) {
+    let ctrl = Rc::new(ManualSlotCtrl {
+      ready: Rc::new(Cell::new(false)),
+      waker: Rc::new(RefCell::new(None)),
+      poll_cnt: Rc::new(Cell::new(0)),
+    });
+    (
+      Self {
+        value: Some(value),
+        ctrl: Rc::clone(&ctrl),
+      },
+      ctrl,
+    )
   }
 }
 
@@ -520,13 +608,13 @@ impl<T: Unpin> Future for ManualSlotFut<T> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
     let this = self.get_mut();
-    this.poll_cnt.set(this.poll_cnt.get() + 1);
-    if this.ready.get()
+    this.ctrl.poll_cnt.set(this.ctrl.poll_cnt.get() + 1);
+    if this.ctrl.ready.get()
       && let Some(val) = this.value.take()
     {
       return Poll::Ready(val);
     }
-    *this.waker.borrow_mut() = Some(cx.waker().clone());
+    *this.ctrl.waker.borrow_mut() = Some(cx.waker().clone());
     Poll::Pending
   }
 }
@@ -581,8 +669,7 @@ fn ur4_01_join_wave_never_repolls_pending_slot_in_single_poll() {
   let polls = [p0.poll_cnt(), p1.poll_cnt(), p2.poll_cnt()];
   let drops = [p0.drop_cnt(), p1.drop_cnt(), p2.drop_cnt()];
 
-  let wake_hits = Rc::new(Cell::new(0));
-  let waker = rc_waker(&wake_hits);
+  let (waker, _) = cross_thread::hit_waker();
   let mut cx = Context::from_waker(&waker);
   {
     let mut fut = core_pin::pin!(join_wave([p0, p1, p2], 2));
@@ -596,37 +683,57 @@ fn ur4_01_join_wave_never_repolls_pending_slot_in_single_poll() {
   }
 }
 
+type ManualSlots<T> = (Vec<ManualSlotFut<T>>, Vec<Rc<ManualSlotCtrl>>);
+
+fn make_manual_slots<T>(n: usize, mk: impl Fn(usize) -> T) -> ManualSlots<T> {
+  let (mut futs, mut ctrls) = (Vec::with_capacity(n), Vec::with_capacity(n));
+  for idx in 0..n {
+    let (f, ctrl) = ManualSlotFut::new(mk(idx));
+    futs.push(f);
+    ctrls.push(ctrl);
+  }
+  (futs, ctrls)
+}
+
+fn drive_manual_slots<F: Future>(
+  mut fut: Pin<&mut F>,
+  ctrls: &[Rc<ManualSlotCtrl>],
+  cx: &mut Context<'_>,
+  pick: impl Fn(usize) -> usize,
+) -> Option<F::Output> {
+  assert!(fut.as_mut().poll(cx).is_pending());
+  for ctrl in ctrls {
+    assert_eq!(ctrl.poll_cnt.get(), 1);
+  }
+  let mut out = None;
+  for step in 0..ctrls.len() {
+    let slot = pick(step);
+    ctrls[slot].ready.set(true);
+    if let Some(w) = ctrls[slot].waker.borrow_mut().take() {
+      w.wake();
+    }
+    if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+      out = Some(res);
+    }
+  }
+  assert_eq!(
+    ctrls.iter().map(|c| c.poll_cnt.get()).sum::<usize>(),
+    2 * ctrls.len()
+  );
+  out
+}
+
 #[test]
 fn ur4_01_join_wave_yields_on_poll_budget_for_continuous_ready_stream() {
   let total = 200_usize;
-  let mut polls = Vec::with_capacity(total);
-  let mut drops = Vec::with_capacity(total);
-  let mut futs = Vec::with_capacity(total);
-  for idx in 0..total {
-    let p = Probe::new(idx, 0);
-    polls.push(p.poll_cnt());
-    drops.push(p.drop_cnt());
-    futs.push(p);
-  }
-
-  let wake_hits = Rc::new(Cell::new(0));
-  let waker = rc_waker(&wake_hits);
+  let (futs, polls, drops) = make_probes(total, |idx| (idx, 0));
+  let (waker, wake_hits) = cross_thread::hit_waker();
   let mut cx = Context::from_waker(&waker);
   let mut fut = core_pin::pin!(join_wave(futs, 4));
 
-  assert!(
-    fut.as_mut().poll(&mut cx).is_pending(),
-    "continuous ready stream must yield once poll budget is reached"
-  );
-  assert!(
-    wake_hits.get() >= 1,
-    "budget yield must reschedule outer waker"
-  );
-  let polled_after_first = polls.iter().filter(|p| p.get() > 0).count();
-  assert!(
-    polled_after_first < total,
-    "single poll consumed {polled_after_first}/{total} items without yielding"
-  );
+  assert!(fut.as_mut().poll(&mut cx).is_pending());
+  assert!(wake_hits.hits() >= 1);
+  assert!(polls.iter().filter(|p| p.get() > 0).count() < total);
 
   let mut final_out = None;
   for _ in 0..16 {
@@ -635,8 +742,7 @@ fn ur4_01_join_wave_yields_on_poll_budget_for_continuous_ready_stream() {
       break;
     }
   }
-  let want: Vec<usize> = (0..total).collect();
-  assert_eq!(final_out, Some(want));
+  assert_eq!(final_out, Some((0..total).collect::<Vec<_>>()));
   for d in drops {
     assert_eq!(d.get(), 1);
   }
@@ -645,73 +751,23 @@ fn ur4_01_join_wave_yields_on_poll_budget_for_continuous_ready_stream() {
 #[test]
 fn ur4_01_join_all_and_try_join_all_dispatch_by_slot_waker_in_linear_polls() {
   let n = 64_usize;
-
-  let mut ctrls = Vec::with_capacity(n);
-  let mut fut_li = Vec::with_capacity(n);
-  for idx in 0..n {
-    let (f, ctrl) = ManualSlotFut::new(idx * 3);
-    ctrls.push(ctrl);
-    fut_li.push(f);
-  }
-
-  let wake_hits = Rc::new(Cell::new(0));
-  let outer_waker = rc_waker(&wake_hits);
+  let (outer_waker, _) = cross_thread::hit_waker();
   let mut cx = Context::from_waker(&outer_waker);
-  let mut fut = core_pin::pin!(join_all(fut_li));
 
-  assert!(fut.as_mut().poll(&mut cx).is_pending());
-  for ctrl in &ctrls {
-    assert_eq!(ctrl.poll_cnt.get(), 1);
-  }
+  let (fut_li, ctrls) = make_manual_slots(n, |idx| idx * 3);
+  let done = drive_manual_slots(core_pin::pin!(join_all(fut_li)), &ctrls, &mut cx, |s| {
+    n - 1 - s
+  });
+  assert_eq!(done, Some((0..n).map(|i| i * 3).collect()));
 
-  let mut done = None;
-  for step in 0..n {
-    let slot = n - 1 - step;
-    ctrls[slot].ready.set(true);
-    let slot_waker = ctrls[slot].waker.borrow_mut().take();
-    assert!(slot_waker.is_some());
-    if let Some(w) = slot_waker {
-      w.wake();
-    }
-    match fut.as_mut().poll(&mut cx) {
-      Poll::Ready(out) => {
-        done = Some(out);
-      }
-      Poll::Pending => {
-        assert!(step + 1 < n);
-      }
-    }
-  }
-  let want: Vec<usize> = (0..n).map(|i| i * 3).collect();
-  assert_eq!(done, Some(want));
-  let total_polls: usize = ctrls.iter().map(|c| c.poll_cnt.get()).sum();
-  assert_eq!(total_polls, 2 * n, "expected O(N) polls across N wakeups");
-
-  let mut try_ctrls = Vec::with_capacity(n);
-  let mut try_fut = Vec::with_capacity(n);
-  for idx in 0..n {
-    let (f, ctrl) = ManualSlotFut::new(Ok::<usize, ()>(idx * 5));
-    try_ctrls.push(ctrl);
-    try_fut.push(f);
-  }
-
-  let mut fut = core_pin::pin!(try_join_all(try_fut));
-  assert!(fut.as_mut().poll(&mut cx).is_pending());
-  let mut try_done = None;
-  for step in 0..n {
-    let slot = (step * 17) % n;
-    try_ctrls[slot].ready.set(true);
-    if let Some(w) = try_ctrls[slot].waker.borrow_mut().take() {
-      w.wake();
-    }
-    if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
-      try_done = Some(res);
-    }
-  }
-  let try_want: Vec<usize> = (0..n).map(|i| i * 5).collect();
-  assert_eq!(try_done, Some(Ok(try_want)));
-  let total_try_polls: usize = try_ctrls.iter().map(|c| c.poll_cnt.get()).sum();
-  assert_eq!(total_try_polls, 2 * n);
+  let (try_fut, try_ctrls) = make_manual_slots(n, |idx| Ok::<usize, ()>(idx * 5));
+  let try_done = drive_manual_slots(
+    core_pin::pin!(try_join_all(try_fut)),
+    &try_ctrls,
+    &mut cx,
+    |s| (s * 17) % n,
+  );
+  assert_eq!(try_done, Some(Ok((0..n).map(|i| i * 5).collect())));
 }
 
 #[test]
@@ -722,37 +778,18 @@ fn ur4_01_small_concurrency_avoids_16_slot_inline_stack_bloat() {
   let f_try = try_join_all([BigResultFut([0; 4096])]);
   let f_vec = join_all(Vec::<BigFut>::new());
 
-  assert!(
-    mem::size_of_val(&f_all) * 4 < inline_budget_16,
-    "join_all frame {} must stay far below 16-slot budget {inline_budget_16}",
-    mem::size_of_val(&f_all)
-  );
-  assert!(
-    mem::size_of_val(&f_wave) * 4 < inline_budget_16,
-    "join_wave frame {} must stay far below 16-slot budget {inline_budget_16}",
-    mem::size_of_val(&f_wave)
-  );
-  assert!(
-    mem::size_of_val(&f_try) * 4 < inline_budget_16,
-    "try_join_all frame {} must stay far below 16-slot budget {inline_budget_16}",
-    mem::size_of_val(&f_try)
-  );
-  assert!(
-    mem::size_of_val(&f_vec) < 1024,
-    "heap-backed driver frame {} should not embed F inline",
-    mem::size_of_val(&f_vec)
-  );
+  for sz in [
+    mem::size_of_val(&f_all),
+    mem::size_of_val(&f_wave),
+    mem::size_of_val(&f_try),
+  ] {
+    assert!(sz * 4 < inline_budget_16);
+  }
+  assert!(mem::size_of_val(&f_vec) < 1024);
   assert_eq!(block_on(f_all), vec![4096]);
   assert_eq!(block_on(f_wave), vec![4096]);
   assert_eq!(block_on(f_try), Ok(vec![4096]));
   assert!(block_on(f_vec).is_empty());
 }
 
-#[test]
-fn ur4_01_join_wave_caps_inflated_size_hint_without_oom() {
-  let iter = HugeHintIter {
-    next_val: 0,
-    limit: 5,
-  };
-  assert_eq!(block_on(join_wave(iter, 2)), vec![0, 1, 2, 3, 4]);
-}
+// Combined into ur5_02_combinators_cap_inflated_size_hint_without_oom above.

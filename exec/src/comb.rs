@@ -4,91 +4,218 @@
 //! on the caller's stack with [`pin!`] and never allocate or touch `unsafe`.
 //! Variable-length combinators ([`join_all`], [`join_wave`], [`try_join_all`])
 //! allocate slots dynamically with `Box::pin` and dispatch per-slot wakes via a
-//! single-core `RawWaker` readiness queue, clearing each completed slot as soon
+//! thread-safe `RawWaker` readiness queue, clearing each completed slot as soon
 //! as it resolves so a finished future is dropped immediately and never polled
 //! again.
 
-use alloc::{boxed::Box, collections::VecDeque, rc::Rc, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use core::{
-  cell::RefCell,
   future::{Future, poll_fn},
   iter,
   ops::ControlFlow,
   pin::{Pin, pin},
-  task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+  task::{Context, Poll, Waker},
 };
 
+use sync_wake::{HubHandle, SlotHandle};
+
 const WAVE_POLL_BUDGET: usize = 64;
+const MAX_PREALLOC_SLOTS: usize = 1024;
 
-struct WakeHub {
-  outer: Option<Waker>,
-  ready: VecDeque<usize>,
-  queued: Vec<bool>,
-}
+/// Synchronized cross-thread waker storage behind [`SlotDriver`].
+mod sync_wake {
+  #![expect(
+    clippy::disallowed_types,
+    reason = "Waker is unconditionally Send + Sync, so per-slot wake state must synchronize across threads"
+  )]
 
-struct SlotWake {
-  slot_idx: usize,
-  hub: Rc<RefCell<WakeHub>>,
-}
-
-static SLOT_WAKER_VTABLE: RawWakerVTable =
-  RawWakerVTable::new(slot_clone, slot_wake, slot_wake_by_ref, slot_drop);
-
-fn wake_slot(slot: &SlotWake) {
-  let outer = {
-    let mut hub = slot.hub.borrow_mut();
-    if let Some(flag) = hub.queued.get_mut(slot.slot_idx)
-      && !*flag
-    {
-      *flag = true;
-      hub.ready.push_back(slot.slot_idx);
-    }
-    hub.outer.clone()
+  use alloc::{collections::VecDeque, sync::Arc};
+  use core::{
+    sync::atomic::{AtomicBool, Ordering},
+    task::{RawWaker, RawWakerVTable, Waker},
   };
-  if let Some(waker) = outer {
-    waker.wake();
+
+  use crate::cold_mutex::ColdMutex;
+
+  struct WakeHubState {
+    outer: Option<Waker>,
+    ready: VecDeque<usize>,
   }
-}
 
-unsafe fn slot_clone(data: *const ()) -> RawWaker {
-  let ptr = data.cast::<SlotWake>();
-  // SAFETY: `data` was produced from `Rc::into_raw` on a `SlotWake` and stays alive until `slot_drop`.
-  unsafe { Rc::increment_strong_count(ptr) };
-  RawWaker::new(data, &SLOT_WAKER_VTABLE)
-}
+  pub(super) struct WakeHub {
+    state: ColdMutex<WakeHubState>,
+  }
 
-unsafe fn slot_wake(data: *const ()) {
-  // SAFETY: `wake` consumes one strong `Rc<SlotWake>` ownership created by `Rc::into_raw`.
-  let slot = unsafe { Rc::from_raw(data.cast::<SlotWake>()) };
-  wake_slot(&slot);
-}
+  impl WakeHub {
+    pub(super) fn new(cap: usize) -> Self {
+      Self {
+        state: ColdMutex::new(WakeHubState {
+          outer: None,
+          ready: VecDeque::with_capacity(cap),
+        }),
+      }
+    }
 
-unsafe fn slot_wake_by_ref(data: *const ()) {
-  // SAFETY: `wake_by_ref` borrows a live `SlotWake` behind a valid `Rc` reference.
-  let slot = unsafe { &*data.cast::<SlotWake>() };
-  wake_slot(slot);
-}
+    pub(super) fn arm_parent(&self, outer: &Waker) {
+      let same = self
+        .state
+        .lock()
+        .outer
+        .as_ref()
+        .is_some_and(|prev| prev.will_wake(outer));
+      if same {
+        return;
+      }
+      let cloned = outer.clone();
+      let displaced = self.state.lock().outer.replace(cloned);
+      drop(displaced);
+    }
 
-unsafe fn slot_drop(data: *const ()) {
-  // SAFETY: `drop` releases one strong `Rc<SlotWake>` ownership created by `Rc::into_raw`.
-  drop(unsafe { Rc::from_raw(data.cast::<SlotWake>()) });
+    pub(super) fn push_ready(&self, slot_idx: usize) -> Option<Waker> {
+      let mut state = self.state.lock();
+      state.ready.push_back(slot_idx);
+      state.outer.take()
+    }
+
+    pub(super) fn pop_ready(&self) -> Option<usize> {
+      self.state.lock().ready.pop_front()
+    }
+
+    pub(super) fn clear(&self) {
+      let displaced = {
+        let mut state = self.state.lock();
+        state.ready.clear();
+        state.outer.take()
+      };
+      drop(displaced);
+    }
+  }
+
+  pub(super) struct SlotWake {
+    slot_idx: usize,
+    queued: AtomicBool,
+    alive: AtomicBool,
+    hub: Arc<WakeHub>,
+  }
+
+  impl SlotWake {
+    fn wake_by_ref(&self) {
+      if !self.alive.load(Ordering::Acquire) || self.queued.swap(true, Ordering::AcqRel) {
+        return;
+      }
+      if let Some(waker) = self.hub.push_ready(self.slot_idx) {
+        waker.wake();
+      }
+    }
+
+    #[inline]
+    pub(super) fn try_mark_queued(&self) -> bool {
+      self.alive.load(Ordering::Acquire) && !self.queued.swap(true, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(super) fn clear_queued(&self) {
+      self.queued.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn mark_dead(&self) {
+      self.alive.store(false, Ordering::Release);
+    }
+  }
+
+  static SLOT_WAKER_VTABLE: RawWakerVTable =
+    RawWakerVTable::new(slot_clone, slot_wake, slot_wake_by_ref, slot_drop);
+
+  /// Clones a slot waker safely from any thread.
+  ///
+  /// # Safety
+  ///
+  /// `data` must be a non-null pointer produced by `Arc::into_raw` on a live
+  /// `SlotWake` with strong count at least one.
+  unsafe fn slot_clone(data: *const ()) -> RawWaker {
+    let ptr = data.cast::<SlotWake>();
+    // SAFETY: `data` came from `Arc::into_raw` on a live `SlotWake` whose
+    // strong count stays >= 1 across this clone.
+    unsafe { Arc::increment_strong_count(ptr) };
+    RawWaker::new(data, &SLOT_WAKER_VTABLE)
+  }
+
+  /// Wakes the target slot and consumes this waker's strong reference.
+  ///
+  /// # Safety
+  ///
+  /// `data` must own one strong `Arc<SlotWake>` reference created by `Arc::into_raw`.
+  unsafe fn slot_wake(data: *const ()) {
+    // SAFETY: `wake` consumes one strong `Arc<SlotWake>` ownership created by `Arc::into_raw`.
+    let slot = unsafe { Arc::from_raw(data.cast::<SlotWake>()) };
+    slot.wake_by_ref();
+  }
+
+  /// Wakes the target slot without consuming the waker.
+  ///
+  /// # Safety
+  ///
+  /// `data` must point to a live `SlotWake` whose strong count remains >= 1
+  /// across this call.
+  unsafe fn slot_wake_by_ref(data: *const ()) {
+    // SAFETY: caller keeps the waker alive during `wake_by_ref`, and
+    // `SlotWake` uses only atomic flags and synchronized `WakeHub` state.
+    let slot = unsafe { &*data.cast::<SlotWake>() };
+    slot.wake_by_ref();
+  }
+
+  /// Releases one strong reference to the target slot.
+  ///
+  /// # Safety
+  ///
+  /// `data` must own one strong `Arc<SlotWake>` reference created by `Arc::into_raw`.
+  unsafe fn slot_drop(data: *const ()) {
+    // SAFETY: `drop` releases one strong `Arc<SlotWake>` ownership created by `Arc::into_raw`.
+    drop(unsafe { Arc::from_raw(data.cast::<SlotWake>()) });
+  }
+
+  pub(super) type SlotHandle = Arc<SlotWake>;
+  pub(super) type HubHandle = Arc<WakeHub>;
+
+  pub(super) fn new_hub(cap: usize) -> HubHandle {
+    Arc::new(WakeHub::new(cap))
+  }
+
+  pub(super) fn new_slot(hub: &HubHandle, slot_idx: usize) -> (SlotHandle, Waker) {
+    let target = Arc::new(SlotWake {
+      slot_idx,
+      queued: AtomicBool::new(true),
+      alive: AtomicBool::new(true),
+      hub: Arc::clone(hub),
+    });
+    let raw = RawWaker::new(
+      Arc::into_raw(Arc::clone(&target)).cast(),
+      &SLOT_WAKER_VTABLE,
+    );
+    // SAFETY: `SLOT_WAKER_VTABLE` obeys `RawWaker` clone/wake/wake_by_ref/drop
+    // atomic refcounting contracts for `Arc<SlotWake>` across threads.
+    let waker = unsafe { Waker::from_raw(raw) };
+    (target, waker)
+  }
 }
 
 struct SlotDriver<F> {
   slots: Vec<Pin<Box<Option<F>>>>,
   orig_idx: Vec<Option<usize>>,
+  targets: Vec<SlotHandle>,
   wakers: Vec<Waker>,
-  hub: Rc<RefCell<WakeHub>>,
+  hub: HubHandle,
   scratch: VecDeque<usize>,
   active: usize,
 }
 
 impl<F> Drop for SlotDriver<F> {
   fn drop(&mut self) {
-    if let Ok(mut hub) = self.hub.try_borrow_mut() {
-      hub.outer = None;
-      hub.ready.clear();
+    for target in &self.targets {
+      target.mark_dead();
     }
+    self.hub.clear();
   }
 }
 
@@ -97,12 +224,9 @@ impl<F> SlotDriver<F> {
     Self {
       slots: Vec::with_capacity(cap),
       orig_idx: Vec::with_capacity(cap),
+      targets: Vec::with_capacity(cap),
       wakers: Vec::with_capacity(cap),
-      hub: Rc::new(RefCell::new(WakeHub {
-        outer: None,
-        ready: VecDeque::with_capacity(cap),
-        queued: Vec::with_capacity(cap),
-      })),
+      hub: sync_wake::new_hub(cap),
       scratch: VecDeque::with_capacity(cap),
       active: 0,
     }
@@ -111,7 +235,7 @@ impl<F> SlotDriver<F> {
   fn from_all(fut_li: impl IntoIterator<Item = F>) -> Self {
     let iter = fut_li.into_iter();
     let (lo, _) = iter.size_hint();
-    let mut driver = Self::with_capacity(lo);
+    let mut driver = Self::with_capacity(lo.min(MAX_PREALLOC_SLOTS));
     for fut in iter {
       let orig = driver.slots.len();
       driver.push_slot(fut, orig);
@@ -120,7 +244,7 @@ impl<F> SlotDriver<F> {
   }
 
   fn from_wave(iter: &mut impl Iterator<Item = F>, limit: usize) -> (Self, usize) {
-    let mut driver = Self::with_capacity(limit);
+    let mut driver = Self::with_capacity(limit.min(MAX_PREALLOC_SLOTS));
     let mut count = 0_usize;
     for _ in 0..limit {
       let Some(fut) = iter.next() else {
@@ -136,21 +260,10 @@ impl<F> SlotDriver<F> {
     let slot_idx = self.slots.len();
     self.slots.push(Box::pin(Some(fut)));
     self.orig_idx.push(Some(orig));
-    let slot_wake = Rc::new(SlotWake {
-      slot_idx,
-      hub: Rc::clone(&self.hub),
-    });
-    // SAFETY: `SLOT_WAKER_VTABLE` matches `Rc::into_raw(slot_wake)` clone/wake/drop semantics.
-    let waker = unsafe {
-      Waker::from_raw(RawWaker::new(
-        Rc::into_raw(slot_wake).cast(),
-        &SLOT_WAKER_VTABLE,
-      ))
-    };
+    let (target, waker) = sync_wake::new_slot(&self.hub, slot_idx);
+    self.targets.push(target);
     self.wakers.push(waker);
-    let mut hub = self.hub.borrow_mut();
-    hub.queued.push(true);
-    hub.ready.push_back(slot_idx);
+    let _ = self.hub.push_ready(slot_idx);
     self.active += 1;
   }
 
@@ -162,6 +275,7 @@ impl<F> SlotDriver<F> {
 
   #[inline]
   fn retire_slot_cleared(&mut self, slot_idx: usize) {
+    self.targets[slot_idx].mark_dead();
     self.orig_idx[slot_idx] = None;
     self.active -= 1;
   }
@@ -172,6 +286,10 @@ impl<F> SlotDriver<F> {
   }
 
   fn drop_all(&mut self) {
+    for target in &self.targets {
+      target.mark_dead();
+    }
+    self.hub.clear();
     for (slot, orig) in self.slots.iter_mut().zip(self.orig_idx.iter_mut()) {
       if orig.take().is_some() {
         slot.as_mut().set(None);
@@ -182,19 +300,13 @@ impl<F> SlotDriver<F> {
 
   fn prepare_poll(&mut self, cx: &Context<'_>) {
     self.scratch.clear();
-    {
-      let mut hub = self.hub.borrow_mut();
-      match hub.outer.as_ref() {
-        Some(prev) if prev.will_wake(cx.waker()) => {}
-        _ => hub.outer = Some(cx.waker().clone()),
+    self.hub.arm_parent(cx.waker());
+    while let Some(slot_idx) = self.hub.pop_ready() {
+      if let Some(target) = self.targets.get(slot_idx) {
+        target.clear_queued();
       }
-      while let Some(slot_idx) = hub.ready.pop_front() {
-        if let Some(flag) = hub.queued.get_mut(slot_idx) {
-          *flag = false;
-        }
-        if self.orig_idx.get(slot_idx).copied().flatten().is_some() {
-          self.scratch.push_back(slot_idx);
-        }
+      if self.orig_idx.get(slot_idx).copied().flatten().is_some() {
+        self.scratch.push_back(slot_idx);
       }
     }
 
@@ -215,15 +327,11 @@ impl<F> SlotDriver<F> {
   }
 
   fn requeue_ready_and_wake(&mut self, first: usize, cx: &Context<'_>) {
-    {
-      let mut hub = self.hub.borrow_mut();
-      for slot_idx in iter::once(first).chain(self.scratch.drain(..)) {
-        if let Some(flag) = hub.queued.get_mut(slot_idx)
-          && !*flag
-        {
-          *flag = true;
-          hub.ready.push_back(slot_idx);
-        }
+    for slot_idx in iter::once(first).chain(self.scratch.drain(..)) {
+      if let Some(target) = self.targets.get(slot_idx)
+        && target.try_mark_queued()
+      {
+        let _ = self.hub.push_ready(slot_idx);
       }
     }
     cx.waker().wake_by_ref();
@@ -361,9 +469,9 @@ pub async fn select<A: Future, B: Future>(a: A, b: B) -> Either<A::Output, B::Ou
 
 /// Awaits every future in `fut_li` concurrently and returns outputs in input order.
 ///
-/// Up to 16 futures stay inline on the caller's stack; additional futures spill
-/// to `Vec<Pin<Box<Option<F>>>>`. Each completed future is dropped immediately
-/// and never polled again.
+/// Allocates one `Pin<Box<Option<F>>>` slot per input future and dispatches
+/// per-slot wakeups through a thread-safe readiness queue. Each completed future
+/// is dropped immediately and never polled again.
 pub async fn join_all<F: Future>(fut_li: impl IntoIterator<Item = F>) -> Vec<F::Output> {
   let mut driver = SlotDriver::from_all(fut_li);
   let total = driver.active;
@@ -408,7 +516,10 @@ pub async fn join_wave<F: Future>(
     return Vec::new();
   }
 
-  let cap = lo.min(limit.saturating_mul(4)).max(initial);
+  let cap = lo
+    .min(limit.saturating_mul(4))
+    .min(MAX_PREALLOC_SLOTS)
+    .max(initial);
   let mut results: Vec<Option<F::Output>> = Vec::with_capacity(cap);
   results.resize_with(initial, || None);
   let mut iter_done = false;
