@@ -129,8 +129,7 @@ impl ExpBackoff {
   #[inline]
   #[must_use]
   pub fn equal_jitter_delay(&self, attempt: u32) -> Duration {
-    let ceiling = self.ceiling_us(attempt);
-    let floor = (ceiling / 2).max(self.base_us.min(ceiling)).max(1);
+    let (floor, ceiling) = equal_jitter_bounds(self.base_us, self.ceiling_us(attempt));
     Duration::from_micros(fastrand::u64(floor..=ceiling))
   }
 
@@ -158,6 +157,16 @@ fn jitter_us(cfg: ExpBackoff, attempt: u32) -> u64 {
   fastrand::u64(0..cfg.ceiling_us(attempt))
 }
 
+/// Bounds of the equal-jitter window for an already clamped `ceiling`.
+///
+/// Returns `(floor, ceiling)` where the floor is `max(ceiling / 2, base_us,
+/// 1)` and is never larger than `ceiling` for any `ceiling >= 1`.
+#[inline]
+fn equal_jitter_bounds(base_us: u64, ceiling: u64) -> (u64, u64) {
+  let floor = (ceiling / 2).max(base_us.min(ceiling)).max(1);
+  (floor, ceiling)
+}
+
 /// Mixes a 64-bit integer deterministically via SplitMix64.
 #[inline]
 const fn splitmix64(mut x: u64) -> u64 {
@@ -177,14 +186,8 @@ pub fn equal_jitter_us(base_us: u64, cap_us: u64, attempt: u32, seed: u64) -> u6
   if base_us == 0 || cap_us == 0 {
     return 0;
   }
-  let eff_cap = cap_us.max(base_us);
-  let shift_len = attempt.min(63);
-  let shifted = 1_u64
-    .checked_shl(shift_len)
-    .and_then(|mul| base_us.checked_mul(mul))
-    .unwrap_or(eff_cap);
-  let ceiling = shifted.min(eff_cap);
-  let floor = (ceiling / 2).max(base_us);
+  let policy_ceiling = ExpBackoff::new(base_us, cap_us, 63).ceiling_us(attempt);
+  let (floor, ceiling) = equal_jitter_bounds(base_us, policy_ceiling);
   let span = ceiling.saturating_sub(floor).saturating_add(1);
   let mixed = splitmix64(seed ^ u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15));
   floor.saturating_add(mixed % span)

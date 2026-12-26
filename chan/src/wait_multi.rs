@@ -288,6 +288,38 @@ impl MultiWait {
 
     woke.then_some(all_local)
   }
+
+  /// Probes waiter visibility once before dispatching single- or multi-waiter wakes.
+  #[inline]
+  fn probe_fast(&self, after_rmw: bool) -> u8 {
+    if after_rmw {
+      probe_wait_u8_after_rmw(self.state.local, self.state.sc, &self.state.st)
+    } else {
+      probe_wait_u8(self.state.local, self.state.sc, &self.state.st)
+    }
+  }
+
+  /// Probes waiter visibility and wakes at most one waiter, returning `rx_closed`.
+  #[inline]
+  fn probe_wake_one_pub(&self, after_rmw: bool) -> (Option<bool>, bool) {
+    let fast = self.probe_fast(after_rmw);
+    let wake = if (fast & MW_ANY_WAIT) != 0 {
+      self.wake_one_with(fast)
+    } else {
+      None
+    };
+    (wake, (fast & MW_RX_CLOSED_BIT) != 0)
+  }
+
+  /// Probes waiter visibility and wakes up to `cnt` waiters, returning `rx_closed`.
+  #[inline]
+  fn probe_wake_many_pub(&self, after_rmw: bool, cnt: usize) -> bool {
+    let fast = self.probe_fast(after_rmw);
+    if (fast & MW_ANY_WAIT) != 0 {
+      self.wake_many(cnt);
+    }
+    (fast & MW_RX_CLOSED_BIT) != 0
+  }
 }
 
 impl WaitReg for MultiWait {
@@ -499,36 +531,22 @@ impl WaitReg for MultiWait {
 
   #[inline]
   fn try_wake_one(&self) -> Option<bool> {
-    let fast = probe_wait_u8(self.state.local, self.state.sc, &self.state.st);
-    if (fast & MW_ANY_WAIT) == 0 {
-      return None;
-    }
-    self.wake_one_with(fast)
+    self.try_wake_one_pub().0
   }
 
   #[inline]
   fn try_wake_many(&self, cnt: usize) {
-    let fast = probe_wait_u8(self.state.local, self.state.sc, &self.state.st);
-    if (fast & MW_ANY_WAIT) != 0 {
-      self.wake_many(cnt);
-    }
+    let _ = self.try_wake_many_pub(cnt);
   }
 
   #[inline]
   fn try_wake_one_after_rmw(&self) -> Option<bool> {
-    let fast = probe_wait_u8_after_rmw(self.state.local, self.state.sc, &self.state.st);
-    if (fast & MW_ANY_WAIT) == 0 {
-      return None;
-    }
-    self.wake_one_with(fast)
+    self.try_wake_one_after_rmw_pub().0
   }
 
   #[inline]
   fn try_wake_many_after_rmw(&self, cnt: usize) {
-    let fast = probe_wait_u8_after_rmw(self.state.local, self.state.sc, &self.state.st);
-    if (fast & MW_ANY_WAIT) != 0 {
-      self.wake_many(cnt);
-    }
+    let _ = self.try_wake_many_after_rmw_pub(cnt);
   }
 
   #[inline]
@@ -545,42 +563,22 @@ impl WaitReg for MultiWait {
 
   #[inline]
   fn try_wake_one_pub(&self) -> (Option<bool>, bool) {
-    let fast = probe_wait_u8(self.state.local, self.state.sc, &self.state.st);
-    let wake = if (fast & MW_ANY_WAIT) != 0 {
-      self.wake_one_with(fast)
-    } else {
-      None
-    };
-    (wake, (fast & MW_RX_CLOSED_BIT) != 0)
+    self.probe_wake_one_pub(false)
   }
 
   #[inline]
   fn try_wake_one_after_rmw_pub(&self) -> (Option<bool>, bool) {
-    let fast = probe_wait_u8_after_rmw(self.state.local, self.state.sc, &self.state.st);
-    let wake = if (fast & MW_ANY_WAIT) != 0 {
-      self.wake_one_with(fast)
-    } else {
-      None
-    };
-    (wake, (fast & MW_RX_CLOSED_BIT) != 0)
+    self.probe_wake_one_pub(true)
   }
 
   #[inline]
   fn try_wake_many_pub(&self, cnt: usize) -> bool {
-    let fast = probe_wait_u8(self.state.local, self.state.sc, &self.state.st);
-    if (fast & MW_ANY_WAIT) != 0 {
-      self.wake_many(cnt);
-    }
-    (fast & MW_RX_CLOSED_BIT) != 0
+    self.probe_wake_many_pub(false, cnt)
   }
 
   #[inline]
   fn try_wake_many_after_rmw_pub(&self, cnt: usize) -> bool {
-    let fast = probe_wait_u8_after_rmw(self.state.local, self.state.sc, &self.state.st);
-    if (fast & MW_ANY_WAIT) != 0 {
-      self.wake_many(cnt);
-    }
-    (fast & MW_RX_CLOSED_BIT) != 0
+    self.probe_wake_many_pub(true, cnt)
   }
 
   fn add_sel(&self, sel: SelHandle) -> bool {

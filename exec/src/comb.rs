@@ -1,60 +1,258 @@
-//! Stack-first, zero-`unsafe` future combinators for single-core executors.
+//! Stack-first future combinators for single-core executors.
 //!
 //! Binary combinators ([`join`], [`try_join`], [`select`]) pin both operands
-//! on the caller's stack with [`pin!`] and never allocate. Variable-length
-//! combinators ([`join_all`], [`join_wave`], [`try_join_all`]) keep up to 16
-//! futures inline on the stack before spilling excess slots to `Box::pin`,
-//! clearing every completed slot at once so a finished future is dropped
-//! immediately and never polled again.
+//! on the caller's stack with [`pin!`] and never allocate or touch `unsafe`.
+//! Variable-length combinators ([`join_all`], [`join_wave`], [`try_join_all`])
+//! allocate slots dynamically with `Box::pin` and dispatch per-slot wakes via a
+//! single-core `RawWaker` readiness queue, clearing each completed slot as soon
+//! as it resolves so a finished future is dropped immediately and never polled
+//! again.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, collections::VecDeque, rc::Rc, vec::Vec};
 use core::{
+  cell::RefCell,
   future::{Future, poll_fn},
+  iter,
+  ops::ControlFlow,
   pin::{Pin, pin},
-  task::Poll,
+  task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
 
-const INLINE_SLOTS: usize = 16;
+const WAVE_POLL_BUDGET: usize = 64;
 
-type OverflowSlotList<F> = Vec<Pin<Box<Option<F>>>>;
+struct WakeHub {
+  outer: Option<Waker>,
+  ready: VecDeque<usize>,
+  queued: Vec<bool>,
+}
 
-macro_rules! pin_inline_16 {
-  ($name:ident) => {
-    let mut s0 = pin!(None);
-    let mut s1 = pin!(None);
-    let mut s2 = pin!(None);
-    let mut s3 = pin!(None);
-    let mut s4 = pin!(None);
-    let mut s5 = pin!(None);
-    let mut s6 = pin!(None);
-    let mut s7 = pin!(None);
-    let mut s8 = pin!(None);
-    let mut s9 = pin!(None);
-    let mut s10 = pin!(None);
-    let mut s11 = pin!(None);
-    let mut s12 = pin!(None);
-    let mut s13 = pin!(None);
-    let mut s14 = pin!(None);
-    let mut s15 = pin!(None);
-    let mut $name: [Pin<&mut Option<_>>; INLINE_SLOTS] = [
-      s0.as_mut(),
-      s1.as_mut(),
-      s2.as_mut(),
-      s3.as_mut(),
-      s4.as_mut(),
-      s5.as_mut(),
-      s6.as_mut(),
-      s7.as_mut(),
-      s8.as_mut(),
-      s9.as_mut(),
-      s10.as_mut(),
-      s11.as_mut(),
-      s12.as_mut(),
-      s13.as_mut(),
-      s14.as_mut(),
-      s15.as_mut(),
-    ];
+struct SlotWake {
+  slot_idx: usize,
+  hub: Rc<RefCell<WakeHub>>,
+}
+
+static SLOT_WAKER_VTABLE: RawWakerVTable =
+  RawWakerVTable::new(slot_clone, slot_wake, slot_wake_by_ref, slot_drop);
+
+fn wake_slot(slot: &SlotWake) {
+  let outer = {
+    let mut hub = slot.hub.borrow_mut();
+    if let Some(flag) = hub.queued.get_mut(slot.slot_idx)
+      && !*flag
+    {
+      *flag = true;
+      hub.ready.push_back(slot.slot_idx);
+    }
+    hub.outer.clone()
   };
+  if let Some(waker) = outer {
+    waker.wake();
+  }
+}
+
+unsafe fn slot_clone(data: *const ()) -> RawWaker {
+  let ptr = data.cast::<SlotWake>();
+  // SAFETY: `data` was produced from `Rc::into_raw` on a `SlotWake` and stays alive until `slot_drop`.
+  unsafe { Rc::increment_strong_count(ptr) };
+  RawWaker::new(data, &SLOT_WAKER_VTABLE)
+}
+
+unsafe fn slot_wake(data: *const ()) {
+  // SAFETY: `wake` consumes one strong `Rc<SlotWake>` ownership created by `Rc::into_raw`.
+  let slot = unsafe { Rc::from_raw(data.cast::<SlotWake>()) };
+  wake_slot(&slot);
+}
+
+unsafe fn slot_wake_by_ref(data: *const ()) {
+  // SAFETY: `wake_by_ref` borrows a live `SlotWake` behind a valid `Rc` reference.
+  let slot = unsafe { &*data.cast::<SlotWake>() };
+  wake_slot(slot);
+}
+
+unsafe fn slot_drop(data: *const ()) {
+  // SAFETY: `drop` releases one strong `Rc<SlotWake>` ownership created by `Rc::into_raw`.
+  drop(unsafe { Rc::from_raw(data.cast::<SlotWake>()) });
+}
+
+struct SlotDriver<F> {
+  slots: Vec<Pin<Box<Option<F>>>>,
+  orig_idx: Vec<Option<usize>>,
+  wakers: Vec<Waker>,
+  hub: Rc<RefCell<WakeHub>>,
+  scratch: VecDeque<usize>,
+  active: usize,
+}
+
+impl<F> Drop for SlotDriver<F> {
+  fn drop(&mut self) {
+    if let Ok(mut hub) = self.hub.try_borrow_mut() {
+      hub.outer = None;
+      hub.ready.clear();
+    }
+  }
+}
+
+impl<F> SlotDriver<F> {
+  fn with_capacity(cap: usize) -> Self {
+    Self {
+      slots: Vec::with_capacity(cap),
+      orig_idx: Vec::with_capacity(cap),
+      wakers: Vec::with_capacity(cap),
+      hub: Rc::new(RefCell::new(WakeHub {
+        outer: None,
+        ready: VecDeque::with_capacity(cap),
+        queued: Vec::with_capacity(cap),
+      })),
+      scratch: VecDeque::with_capacity(cap),
+      active: 0,
+    }
+  }
+
+  fn from_all(fut_li: impl IntoIterator<Item = F>) -> Self {
+    let iter = fut_li.into_iter();
+    let (lo, _) = iter.size_hint();
+    let mut driver = Self::with_capacity(lo);
+    for fut in iter {
+      let orig = driver.slots.len();
+      driver.push_slot(fut, orig);
+    }
+    driver
+  }
+
+  fn from_wave(iter: &mut impl Iterator<Item = F>, limit: usize) -> (Self, usize) {
+    let mut driver = Self::with_capacity(limit);
+    let mut count = 0_usize;
+    for _ in 0..limit {
+      let Some(fut) = iter.next() else {
+        break;
+      };
+      driver.push_slot(fut, count);
+      count += 1;
+    }
+    (driver, count)
+  }
+
+  fn push_slot(&mut self, fut: F, orig: usize) {
+    let slot_idx = self.slots.len();
+    self.slots.push(Box::pin(Some(fut)));
+    self.orig_idx.push(Some(orig));
+    let slot_wake = Rc::new(SlotWake {
+      slot_idx,
+      hub: Rc::clone(&self.hub),
+    });
+    // SAFETY: `SLOT_WAKER_VTABLE` matches `Rc::into_raw(slot_wake)` clone/wake/drop semantics.
+    let waker = unsafe {
+      Waker::from_raw(RawWaker::new(
+        Rc::into_raw(slot_wake).cast(),
+        &SLOT_WAKER_VTABLE,
+      ))
+    };
+    self.wakers.push(waker);
+    let mut hub = self.hub.borrow_mut();
+    hub.queued.push(true);
+    hub.ready.push_back(slot_idx);
+    self.active += 1;
+  }
+
+  #[inline]
+  fn replace_slot(&mut self, slot_idx: usize, fut: F, orig: usize) {
+    self.slots[slot_idx].as_mut().set(Some(fut));
+    self.orig_idx[slot_idx] = Some(orig);
+  }
+
+  #[inline]
+  fn retire_slot_cleared(&mut self, slot_idx: usize) {
+    self.orig_idx[slot_idx] = None;
+    self.active -= 1;
+  }
+
+  #[inline]
+  fn push_ready_local(&mut self, slot_idx: usize) {
+    self.scratch.push_back(slot_idx);
+  }
+
+  fn drop_all(&mut self) {
+    for (slot, orig) in self.slots.iter_mut().zip(self.orig_idx.iter_mut()) {
+      if orig.take().is_some() {
+        slot.as_mut().set(None);
+      }
+    }
+    self.active = 0;
+  }
+
+  fn prepare_poll(&mut self, cx: &Context<'_>) {
+    self.scratch.clear();
+    {
+      let mut hub = self.hub.borrow_mut();
+      match hub.outer.as_ref() {
+        Some(prev) if prev.will_wake(cx.waker()) => {}
+        _ => hub.outer = Some(cx.waker().clone()),
+      }
+      while let Some(slot_idx) = hub.ready.pop_front() {
+        if let Some(flag) = hub.queued.get_mut(slot_idx) {
+          *flag = false;
+        }
+        if self.orig_idx.get(slot_idx).copied().flatten().is_some() {
+          self.scratch.push_back(slot_idx);
+        }
+      }
+    }
+
+    // Tight-loop drivers (such as `Waker::noop()`) never wake individual slots,
+    // so fall back to one pass across active slots when the wake queue is empty.
+    if self.scratch.is_empty() && cx.waker().will_wake(Waker::noop()) {
+      for (slot_idx, orig) in self.orig_idx.iter().enumerate() {
+        if orig.is_some() {
+          self.scratch.push_back(slot_idx);
+        }
+      }
+    }
+  }
+
+  #[inline]
+  fn pop_ready(&mut self) -> Option<usize> {
+    self.scratch.pop_front()
+  }
+
+  fn requeue_ready_and_wake(&mut self, first: usize, cx: &Context<'_>) {
+    {
+      let mut hub = self.hub.borrow_mut();
+      for slot_idx in iter::once(first).chain(self.scratch.drain(..)) {
+        if let Some(flag) = hub.queued.get_mut(slot_idx)
+          && !*flag
+        {
+          *flag = true;
+          hub.ready.push_back(slot_idx);
+        }
+      }
+    }
+    cx.waker().wake_by_ref();
+  }
+
+  #[inline]
+  fn poll_slot_with<R>(
+    &mut self,
+    slot_idx: usize,
+    mut on_ready: impl FnMut(&mut Self, usize, usize, F::Output) -> ControlFlow<R>,
+  ) -> ControlFlow<R>
+  where
+    F: Future,
+  {
+    let Some(orig) = self.orig_idx[slot_idx] else {
+      return ControlFlow::Continue(());
+    };
+    let mut slot_cx = Context::from_waker(&self.wakers[slot_idx]);
+    let polled = self.slots[slot_idx]
+      .as_mut()
+      .as_pin_mut()
+      .map(|fut| fut.poll(&mut slot_cx));
+    if let Some(Poll::Ready(out)) = polled {
+      self.slots[slot_idx].as_mut().set(None);
+      on_ready(self, slot_idx, orig, out)
+    } else {
+      ControlFlow::Continue(())
+    }
+  }
 }
 
 /// Which of the two futures of [`select`] produced the value.
@@ -167,60 +365,25 @@ pub async fn select<A: Future, B: Future>(a: A, b: B) -> Either<A::Output, B::Ou
 /// to `Vec<Pin<Box<Option<F>>>>`. Each completed future is dropped immediately
 /// and never polled again.
 pub async fn join_all<F: Future>(fut_li: impl IntoIterator<Item = F>) -> Vec<F::Output> {
-  pin_inline_16!(inline_futs);
-  let mut inline_idx: [Option<usize>; INLINE_SLOTS] = [None; INLINE_SLOTS];
-  let mut overflow_futs: OverflowSlotList<F> = Vec::new();
-  let mut overflow_idx: Vec<Option<usize>> = Vec::new();
-  let mut total = 0_usize;
-
-  for fut in fut_li {
-    if total < INLINE_SLOTS {
-      inline_idx[total] = Some(total);
-      inline_futs[total].as_mut().set(Some(fut));
-    } else {
-      overflow_idx.push(Some(total));
-      overflow_futs.push(Box::pin(Some(fut)));
-    }
-    total += 1;
-  }
-
+  let mut driver = SlotDriver::from_all(fut_li);
+  let total = driver.active;
   if total == 0 {
     return Vec::new();
   }
 
   let mut results: Vec<Option<F::Output>> = Vec::with_capacity(total);
   results.resize_with(total, || None);
-  let mut remaining = total;
-  let inline_used = total.min(INLINE_SLOTS);
 
   poll_fn(|cx| {
-    for (slot_idx, orig_slot) in inline_idx.iter_mut().enumerate().take(inline_used) {
-      let Some(orig_idx) = *orig_slot else {
-        continue;
-      };
-      if let Some(fut) = inline_futs[slot_idx].as_mut().as_pin_mut()
-        && let Poll::Ready(out) = fut.poll(cx)
-      {
-        inline_futs[slot_idx].as_mut().set(None);
-        *orig_slot = None;
-        results[orig_idx] = Some(out);
-        remaining -= 1;
-      }
+    driver.prepare_poll(cx);
+    while let Some(slot_idx) = driver.pop_ready() {
+      let _ = driver.poll_slot_with(slot_idx, |drv, s_idx, orig, out| {
+        drv.retire_slot_cleared(s_idx);
+        results[orig] = Some(out);
+        ControlFlow::<()>::Continue(())
+      });
     }
-    for (ov_idx, orig_slot) in overflow_idx.iter_mut().enumerate() {
-      let Some(orig_idx) = *orig_slot else {
-        continue;
-      };
-      if let Some(fut) = overflow_futs[ov_idx].as_mut().as_pin_mut()
-        && let Poll::Ready(out) = fut.poll(cx)
-      {
-        overflow_futs[ov_idx].as_mut().set(None);
-        *orig_slot = None;
-        results[orig_idx] = Some(out);
-        remaining -= 1;
-      }
-    }
-    if remaining == 0 {
+    if driver.active == 0 {
       Poll::Ready(())
     } else {
       Poll::Pending
@@ -239,91 +402,44 @@ pub async fn join_wave<F: Future>(
 ) -> Vec<F::Output> {
   let limit = width.max(1);
   let mut iter = fut_li.into_iter();
-  pin_inline_16!(inline_futs);
-  let mut inline_idx: [Option<usize>; INLINE_SLOTS] = [None; INLINE_SLOTS];
-  let mut overflow_futs: OverflowSlotList<F> = Vec::new();
-  let mut overflow_idx: Vec<Option<usize>> = Vec::new();
-
   let (lo, _) = iter.size_hint();
-  let mut results: Vec<Option<F::Output>> = Vec::with_capacity(lo);
-  let mut active = 0_usize;
-
-  for slot in 0..limit {
-    let Some(fut) = iter.next() else {
-      break;
-    };
-    let orig_idx = results.len();
-    results.push(None);
-    if slot < INLINE_SLOTS {
-      inline_idx[slot] = Some(orig_idx);
-      inline_futs[slot].as_mut().set(Some(fut));
-    } else {
-      overflow_idx.push(Some(orig_idx));
-      overflow_futs.push(Box::pin(Some(fut)));
-    }
-    active += 1;
-  }
-
-  if active == 0 {
+  let (mut driver, initial) = SlotDriver::from_wave(&mut iter, limit);
+  if initial == 0 {
     return Vec::new();
   }
 
-  let inline_used = active.min(INLINE_SLOTS);
+  let cap = lo.min(limit.saturating_mul(4)).max(initial);
+  let mut results: Vec<Option<F::Output>> = Vec::with_capacity(cap);
+  results.resize_with(initial, || None);
   let mut iter_done = false;
 
   poll_fn(|cx| {
-    loop {
-      let mut made_progress = false;
-      for (slot_idx, orig_slot) in inline_idx.iter_mut().enumerate().take(inline_used) {
-        let Some(orig_idx) = *orig_slot else {
-          continue;
-        };
-        if let Some(fut) = inline_futs[slot_idx].as_mut().as_pin_mut()
-          && let Poll::Ready(out) = fut.poll(cx)
-        {
-          inline_futs[slot_idx].as_mut().set(None);
-          results[orig_idx] = Some(out);
-          if !iter_done && let Some(next_fut) = iter.next() {
-            let next_idx = results.len();
-            results.push(None);
-            *orig_slot = Some(next_idx);
-            inline_futs[slot_idx].as_mut().set(Some(next_fut));
-            made_progress = true;
-          } else {
-            iter_done = true;
-            *orig_slot = None;
-            active -= 1;
-          }
-        }
-      }
-      for (ov_idx, orig_slot) in overflow_idx.iter_mut().enumerate() {
-        let Some(orig_idx) = *orig_slot else {
-          continue;
-        };
-        if let Some(fut) = overflow_futs[ov_idx].as_mut().as_pin_mut()
-          && let Poll::Ready(out) = fut.poll(cx)
-        {
-          overflow_futs[ov_idx].as_mut().set(None);
-          results[orig_idx] = Some(out);
-          if !iter_done && let Some(next_fut) = iter.next() {
-            let next_idx = results.len();
-            results.push(None);
-            *orig_slot = Some(next_idx);
-            overflow_futs[ov_idx].as_mut().set(Some(next_fut));
-            made_progress = true;
-          } else {
-            iter_done = true;
-            *orig_slot = None;
-            active -= 1;
-          }
-        }
-      }
-      if active == 0 {
-        return Poll::Ready(());
-      }
-      if !made_progress {
+    driver.prepare_poll(cx);
+    let mut polls = 0_usize;
+    while let Some(slot_idx) = driver.pop_ready() {
+      if polls >= WAVE_POLL_BUDGET {
+        driver.requeue_ready_and_wake(slot_idx, cx);
         return Poll::Pending;
       }
+      polls += 1;
+      let _ = driver.poll_slot_with(slot_idx, |drv, s_idx, orig, out| {
+        results[orig] = Some(out);
+        if !iter_done && let Some(next_fut) = iter.next() {
+          let next_idx = results.len();
+          results.push(None);
+          drv.replace_slot(s_idx, next_fut, next_idx);
+          drv.push_ready_local(s_idx);
+        } else {
+          iter_done = true;
+          drv.retire_slot_cleared(s_idx);
+        }
+        ControlFlow::<()>::Continue(())
+      });
+    }
+    if driver.active == 0 {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
     }
   })
   .await;
@@ -338,94 +454,39 @@ pub async fn try_join_all<F, T, E>(fut_li: impl IntoIterator<Item = F>) -> Resul
 where
   F: Future<Output = Result<T, E>>,
 {
-  pin_inline_16!(inline_futs);
-  let mut inline_idx: [Option<usize>; INLINE_SLOTS] = [None; INLINE_SLOTS];
-  let mut overflow_futs: OverflowSlotList<F> = Vec::new();
-  let mut overflow_idx: Vec<Option<usize>> = Vec::new();
-  let mut total = 0_usize;
-
-  for fut in fut_li {
-    if total < INLINE_SLOTS {
-      inline_idx[total] = Some(total);
-      inline_futs[total].as_mut().set(Some(fut));
-    } else {
-      overflow_idx.push(Some(total));
-      overflow_futs.push(Box::pin(Some(fut)));
-    }
-    total += 1;
-  }
-
+  let mut driver = SlotDriver::from_all(fut_li);
+  let total = driver.active;
   if total == 0 {
     return Ok(Vec::new());
   }
 
   let mut results: Vec<Option<T>> = Vec::with_capacity(total);
   results.resize_with(total, || None);
-  let mut remaining = total;
-  let inline_used = total.min(INLINE_SLOTS);
 
   poll_fn(|cx| {
+    driver.prepare_poll(cx);
     let mut first_err = None;
-    for (slot_idx, orig_slot) in inline_idx.iter_mut().enumerate().take(inline_used) {
-      let Some(orig_idx) = *orig_slot else {
-        continue;
-      };
-      if let Some(fut) = inline_futs[slot_idx].as_mut().as_pin_mut() {
-        match fut.poll(cx) {
-          Poll::Ready(Ok(out)) => {
-            inline_futs[slot_idx].as_mut().set(None);
-            *orig_slot = None;
-            results[orig_idx] = Some(out);
-            remaining -= 1;
+    while let Some(slot_idx) = driver.pop_ready() {
+      let flow = driver.poll_slot_with(slot_idx, |drv, s_idx, orig, res| {
+        drv.retire_slot_cleared(s_idx);
+        match res {
+          Ok(out) => {
+            results[orig] = Some(out);
+            ControlFlow::Continue(())
           }
-          Poll::Ready(Err(err)) => {
-            inline_futs[slot_idx].as_mut().set(None);
-            *orig_slot = None;
-            first_err = Some(err);
-            break;
-          }
-          Poll::Pending => {}
+          Err(err) => ControlFlow::Break(err),
         }
-      }
-    }
-    if first_err.is_none() {
-      for (ov_idx, orig_slot) in overflow_idx.iter_mut().enumerate() {
-        let Some(orig_idx) = *orig_slot else {
-          continue;
-        };
-        if let Some(fut) = overflow_futs[ov_idx].as_mut().as_pin_mut() {
-          match fut.poll(cx) {
-            Poll::Ready(Ok(out)) => {
-              overflow_futs[ov_idx].as_mut().set(None);
-              *orig_slot = None;
-              results[orig_idx] = Some(out);
-              remaining -= 1;
-            }
-            Poll::Ready(Err(err)) => {
-              overflow_futs[ov_idx].as_mut().set(None);
-              *orig_slot = None;
-              first_err = Some(err);
-              break;
-            }
-            Poll::Pending => {}
-          }
-        }
+      });
+      if let ControlFlow::Break(err) = flow {
+        first_err = Some(err);
+        break;
       }
     }
     if let Some(err) = first_err {
-      for (i, slot) in inline_idx.iter_mut().enumerate().take(inline_used) {
-        if slot.take().is_some() {
-          inline_futs[i].as_mut().set(None);
-        }
-      }
-      for (ov, slot) in overflow_idx.iter_mut().enumerate() {
-        if slot.take().is_some() {
-          overflow_futs[ov].as_mut().set(None);
-        }
-      }
+      driver.drop_all();
       return Poll::Ready(Err(err));
     }
-    if remaining == 0 {
+    if driver.active == 0 {
       Poll::Ready(Ok(()))
     } else {
       Poll::Pending

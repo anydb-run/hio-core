@@ -263,6 +263,30 @@ impl SingleWait {
     woke.then_some(all_local)
   }
 
+  /// Probes waiter visibility once and optionally wakes the single waiter plus `rx_closed`.
+  #[inline]
+  fn probe_wake_pub(&self, after_rmw: bool) -> (Option<bool>, bool) {
+    let fast = if after_rmw {
+      super::probe_wait_u8_after_rmw(
+        self.inner.state.local,
+        self.inner.state.sc,
+        &self.inner.state.st,
+      )
+    } else {
+      super::probe_wait_u8(
+        self.inner.state.local,
+        self.inner.state.sc,
+        &self.inner.state.st,
+      )
+    };
+    let wake = if (fast & SW_WAIT_MASK) != 0 {
+      self.wake_one_with(fast)
+    } else {
+      None
+    };
+    (wake, (fast & SW_RX_CLOSED_BIT) != 0)
+  }
+
   /// Registers the caller as the active blocking waiter unless closed.
   #[inline]
   fn reg_blocking_impl(&self) -> bool {
@@ -490,52 +514,22 @@ impl WaitReg for SingleWait {
 
   #[inline]
   fn try_wake_one(&self) -> Option<bool> {
-    let fast = super::probe_wait_u8(
-      self.inner.state.local,
-      self.inner.state.sc,
-      &self.inner.state.st,
-    );
-    if (fast & SW_WAIT_MASK) == 0 {
-      return None;
-    }
-    self.wake_one_with(fast)
+    self.try_wake_one_pub().0
   }
 
   #[inline]
-  fn try_wake_many(&self, _cnt: usize) {
-    let fast = super::probe_wait_u8(
-      self.inner.state.local,
-      self.inner.state.sc,
-      &self.inner.state.st,
-    );
-    if (fast & SW_WAIT_MASK) != 0 {
-      let _ = self.wake_one_with(fast);
-    }
+  fn try_wake_many(&self, cnt: usize) {
+    let _ = self.try_wake_many_pub(cnt);
   }
 
   #[inline]
   fn try_wake_one_after_rmw(&self) -> Option<bool> {
-    let fast = super::probe_wait_u8_after_rmw(
-      self.inner.state.local,
-      self.inner.state.sc,
-      &self.inner.state.st,
-    );
-    if (fast & SW_WAIT_MASK) == 0 {
-      return None;
-    }
-    self.wake_one_with(fast)
+    self.try_wake_one_after_rmw_pub().0
   }
 
   #[inline]
-  fn try_wake_many_after_rmw(&self, _cnt: usize) {
-    let fast = super::probe_wait_u8_after_rmw(
-      self.inner.state.local,
-      self.inner.state.sc,
-      &self.inner.state.st,
-    );
-    if (fast & SW_WAIT_MASK) != 0 {
-      let _ = self.wake_one_with(fast);
-    }
+  fn try_wake_many_after_rmw(&self, cnt: usize) {
+    let _ = self.try_wake_many_after_rmw_pub(cnt);
   }
 
   #[inline]
@@ -551,58 +545,22 @@ impl WaitReg for SingleWait {
 
   #[inline]
   fn try_wake_one_pub(&self) -> (Option<bool>, bool) {
-    let fast = super::probe_wait_u8(
-      self.inner.state.local,
-      self.inner.state.sc,
-      &self.inner.state.st,
-    );
-    let wake = if (fast & SW_WAIT_MASK) != 0 {
-      self.wake_one_with(fast)
-    } else {
-      None
-    };
-    (wake, (fast & SW_RX_CLOSED_BIT) != 0)
+    self.probe_wake_pub(false)
   }
 
   #[inline]
   fn try_wake_one_after_rmw_pub(&self) -> (Option<bool>, bool) {
-    let fast = super::probe_wait_u8_after_rmw(
-      self.inner.state.local,
-      self.inner.state.sc,
-      &self.inner.state.st,
-    );
-    let wake = if (fast & SW_WAIT_MASK) != 0 {
-      self.wake_one_with(fast)
-    } else {
-      None
-    };
-    (wake, (fast & SW_RX_CLOSED_BIT) != 0)
+    self.probe_wake_pub(true)
   }
 
   #[inline]
   fn try_wake_many_pub(&self, _cnt: usize) -> bool {
-    let fast = super::probe_wait_u8(
-      self.inner.state.local,
-      self.inner.state.sc,
-      &self.inner.state.st,
-    );
-    if (fast & SW_WAIT_MASK) != 0 {
-      let _ = self.wake_one_with(fast);
-    }
-    (fast & SW_RX_CLOSED_BIT) != 0
+    self.try_wake_one_pub().1
   }
 
   #[inline]
   fn try_wake_many_after_rmw_pub(&self, _cnt: usize) -> bool {
-    let fast = super::probe_wait_u8_after_rmw(
-      self.inner.state.local,
-      self.inner.state.sc,
-      &self.inner.state.st,
-    );
-    if (fast & SW_WAIT_MASK) != 0 {
-      let _ = self.wake_one_with(fast);
-    }
-    (fast & SW_RX_CLOSED_BIT) != 0
+    self.try_wake_one_after_rmw_pub().1
   }
 
   /// A single-waiter registry needs one wake whatever the batch size.

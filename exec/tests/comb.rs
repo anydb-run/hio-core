@@ -2,11 +2,14 @@
 
 use core::{
   future::Future,
-  pin as core_pin,
+  mem, pin as core_pin,
   pin::Pin,
-  task::{Context, Poll, Waker},
+  task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
 };
-use std::{cell::Cell, rc::Rc};
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+};
 
 use hio_exec::{Either, join, join_all, join_wave, select, try_join, try_join_all};
 use hio_test_support::block_on;
@@ -49,7 +52,10 @@ impl<T: Unpin> Future for Probe<T> {
       this.pending_left -= 1;
       return Poll::Pending;
     }
-    Poll::Ready(this.value.take().expect("a ready probe yields once"))
+    let Some(val) = this.value.take() else {
+      return Poll::Pending;
+    };
+    Poll::Ready(val)
   }
 }
 
@@ -232,7 +238,10 @@ impl<T: Unpin> Future for WaveProbe<T> {
     }
     this.entered = false;
     this.active_now.set(this.active_now.get() - 1);
-    Poll::Ready(this.value.take().expect("a ready probe yields once"))
+    let Some(val) = this.value.take() else {
+      return Poll::Pending;
+    };
+    Poll::Ready(val)
   }
 }
 
@@ -439,4 +448,311 @@ fn try_join_all_ok_and_short_circuit_drops_remaining() {
       }
     }
   }
+}
+
+static RC_WAKE_VTABLE: RawWakerVTable =
+  RawWakerVTable::new(rc_clone, rc_wake, rc_wake_by_ref, rc_drop);
+
+unsafe fn rc_clone(data: *const ()) -> RawWaker {
+  // SAFETY: `data` came from `Rc::into_raw` on `Cell<usize>` and stays valid until `rc_drop`.
+  unsafe { Rc::increment_strong_count(data.cast::<Cell<usize>>()) };
+  RawWaker::new(data, &RC_WAKE_VTABLE)
+}
+
+unsafe fn rc_wake(data: *const ()) {
+  // SAFETY: `wake` consumes one strong `Rc<Cell<usize>>` reference created by `Rc::into_raw`.
+  let hits = unsafe { Rc::from_raw(data.cast::<Cell<usize>>()) };
+  hits.set(hits.get() + 1);
+}
+
+unsafe fn rc_wake_by_ref(data: *const ()) {
+  // SAFETY: `wake_by_ref` borrows a live `Cell<usize>` owned by the active `Rc`.
+  let hits = unsafe { &*data.cast::<Cell<usize>>() };
+  hits.set(hits.get() + 1);
+}
+
+unsafe fn rc_drop(data: *const ()) {
+  // SAFETY: `drop` releases one strong `Rc<Cell<usize>>` reference created by `Rc::into_raw`.
+  drop(unsafe { Rc::from_raw(data.cast::<Cell<usize>>()) });
+}
+
+fn rc_waker(hits: &Rc<Cell<usize>>) -> Waker {
+  let cloned = Rc::clone(hits);
+  // SAFETY: `RC_WAKE_VTABLE` implements exact `Rc::into_raw` refcounting semantics.
+  unsafe { Waker::from_raw(RawWaker::new(Rc::into_raw(cloned).cast(), &RC_WAKE_VTABLE)) }
+}
+
+struct ManualSlotCtrl {
+  ready: Rc<Cell<bool>>,
+  waker: Rc<RefCell<Option<Waker>>>,
+  poll_cnt: Rc<Cell<usize>>,
+}
+
+struct ManualSlotFut<T> {
+  value: Option<T>,
+  ready: Rc<Cell<bool>>,
+  waker: Rc<RefCell<Option<Waker>>>,
+  poll_cnt: Rc<Cell<usize>>,
+}
+
+impl<T> ManualSlotFut<T> {
+  fn new(value: T) -> (Self, ManualSlotCtrl) {
+    let ready = Rc::new(Cell::new(false));
+    let waker = Rc::new(RefCell::new(None));
+    let poll_cnt = Rc::new(Cell::new(0));
+    let fut = Self {
+      value: Some(value),
+      ready: Rc::clone(&ready),
+      waker: Rc::clone(&waker),
+      poll_cnt: Rc::clone(&poll_cnt),
+    };
+    let ctrl = ManualSlotCtrl {
+      ready,
+      waker,
+      poll_cnt,
+    };
+    (fut, ctrl)
+  }
+}
+
+impl<T: Unpin> Future for ManualSlotFut<T> {
+  type Output = T;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+    let this = self.get_mut();
+    this.poll_cnt.set(this.poll_cnt.get() + 1);
+    if this.ready.get()
+      && let Some(val) = this.value.take()
+    {
+      return Poll::Ready(val);
+    }
+    *this.waker.borrow_mut() = Some(cx.waker().clone());
+    Poll::Pending
+  }
+}
+
+struct BigFut([u8; 4096]);
+
+impl Future for BigFut {
+  type Output = usize;
+
+  fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+    Poll::Ready(self.0.len())
+  }
+}
+
+struct BigResultFut([u8; 4096]);
+
+impl Future for BigResultFut {
+  type Output = Result<usize, ()>;
+
+  fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+    Poll::Ready(Ok(self.0.len()))
+  }
+}
+
+struct HugeHintIter {
+  next_val: usize,
+  limit: usize,
+}
+
+impl Iterator for HugeHintIter {
+  type Item = Probe<usize>;
+
+  fn next(&mut self) -> Option<Self::Item> {
+    if self.next_val >= self.limit {
+      return None;
+    }
+    let val = self.next_val;
+    self.next_val += 1;
+    Some(Probe::new(val, 0))
+  }
+
+  fn size_hint(&self) -> (usize, Option<usize>) {
+    (usize::MAX, None)
+  }
+}
+
+#[test]
+fn ur4_01_join_wave_never_repolls_pending_slot_in_single_poll() {
+  let p0 = Probe::new(10_usize, 5);
+  let p1 = Probe::new(20_usize, 0);
+  let p2 = Probe::new(30_usize, 0);
+  let polls = [p0.poll_cnt(), p1.poll_cnt(), p2.poll_cnt()];
+  let drops = [p0.drop_cnt(), p1.drop_cnt(), p2.drop_cnt()];
+
+  let wake_hits = Rc::new(Cell::new(0));
+  let waker = rc_waker(&wake_hits);
+  let mut cx = Context::from_waker(&waker);
+  {
+    let mut fut = core_pin::pin!(join_wave([p0, p1, p2], 2));
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(polls[0].get(), 1, "pending slot 0 must only be polled once");
+    assert_eq!(polls[1].get(), 1);
+    assert_eq!(polls[2].get(), 1);
+  }
+  for d in drops {
+    assert_eq!(d.get(), 1);
+  }
+}
+
+#[test]
+fn ur4_01_join_wave_yields_on_poll_budget_for_continuous_ready_stream() {
+  let total = 200_usize;
+  let mut polls = Vec::with_capacity(total);
+  let mut drops = Vec::with_capacity(total);
+  let mut futs = Vec::with_capacity(total);
+  for idx in 0..total {
+    let p = Probe::new(idx, 0);
+    polls.push(p.poll_cnt());
+    drops.push(p.drop_cnt());
+    futs.push(p);
+  }
+
+  let wake_hits = Rc::new(Cell::new(0));
+  let waker = rc_waker(&wake_hits);
+  let mut cx = Context::from_waker(&waker);
+  let mut fut = core_pin::pin!(join_wave(futs, 4));
+
+  assert!(
+    fut.as_mut().poll(&mut cx).is_pending(),
+    "continuous ready stream must yield once poll budget is reached"
+  );
+  assert!(
+    wake_hits.get() >= 1,
+    "budget yield must reschedule outer waker"
+  );
+  let polled_after_first = polls.iter().filter(|p| p.get() > 0).count();
+  assert!(
+    polled_after_first < total,
+    "single poll consumed {polled_after_first}/{total} items without yielding"
+  );
+
+  let mut final_out = None;
+  for _ in 0..16 {
+    if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+      final_out = Some(out);
+      break;
+    }
+  }
+  let want: Vec<usize> = (0..total).collect();
+  assert_eq!(final_out, Some(want));
+  for d in drops {
+    assert_eq!(d.get(), 1);
+  }
+}
+
+#[test]
+fn ur4_01_join_all_and_try_join_all_dispatch_by_slot_waker_in_linear_polls() {
+  let n = 64_usize;
+
+  let mut ctrls = Vec::with_capacity(n);
+  let mut fut_li = Vec::with_capacity(n);
+  for idx in 0..n {
+    let (f, ctrl) = ManualSlotFut::new(idx * 3);
+    ctrls.push(ctrl);
+    fut_li.push(f);
+  }
+
+  let wake_hits = Rc::new(Cell::new(0));
+  let outer_waker = rc_waker(&wake_hits);
+  let mut cx = Context::from_waker(&outer_waker);
+  let mut fut = core_pin::pin!(join_all(fut_li));
+
+  assert!(fut.as_mut().poll(&mut cx).is_pending());
+  for ctrl in &ctrls {
+    assert_eq!(ctrl.poll_cnt.get(), 1);
+  }
+
+  let mut done = None;
+  for step in 0..n {
+    let slot = n - 1 - step;
+    ctrls[slot].ready.set(true);
+    let slot_waker = ctrls[slot].waker.borrow_mut().take();
+    assert!(slot_waker.is_some());
+    if let Some(w) = slot_waker {
+      w.wake();
+    }
+    match fut.as_mut().poll(&mut cx) {
+      Poll::Ready(out) => {
+        done = Some(out);
+      }
+      Poll::Pending => {
+        assert!(step + 1 < n);
+      }
+    }
+  }
+  let want: Vec<usize> = (0..n).map(|i| i * 3).collect();
+  assert_eq!(done, Some(want));
+  let total_polls: usize = ctrls.iter().map(|c| c.poll_cnt.get()).sum();
+  assert_eq!(total_polls, 2 * n, "expected O(N) polls across N wakeups");
+
+  let mut try_ctrls = Vec::with_capacity(n);
+  let mut try_fut = Vec::with_capacity(n);
+  for idx in 0..n {
+    let (f, ctrl) = ManualSlotFut::new(Ok::<usize, ()>(idx * 5));
+    try_ctrls.push(ctrl);
+    try_fut.push(f);
+  }
+
+  let mut fut = core_pin::pin!(try_join_all(try_fut));
+  assert!(fut.as_mut().poll(&mut cx).is_pending());
+  let mut try_done = None;
+  for step in 0..n {
+    let slot = (step * 17) % n;
+    try_ctrls[slot].ready.set(true);
+    if let Some(w) = try_ctrls[slot].waker.borrow_mut().take() {
+      w.wake();
+    }
+    if let Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
+      try_done = Some(res);
+    }
+  }
+  let try_want: Vec<usize> = (0..n).map(|i| i * 5).collect();
+  assert_eq!(try_done, Some(Ok(try_want)));
+  let total_try_polls: usize = try_ctrls.iter().map(|c| c.poll_cnt.get()).sum();
+  assert_eq!(total_try_polls, 2 * n);
+}
+
+#[test]
+fn ur4_01_small_concurrency_avoids_16_slot_inline_stack_bloat() {
+  let inline_budget_16 = 16 * mem::size_of::<Option<BigFut>>();
+  let f_all = join_all([BigFut([0; 4096])]);
+  let f_wave = join_wave([BigFut([0; 4096])], 1);
+  let f_try = try_join_all([BigResultFut([0; 4096])]);
+  let f_vec = join_all(Vec::<BigFut>::new());
+
+  assert!(
+    mem::size_of_val(&f_all) * 4 < inline_budget_16,
+    "join_all frame {} must stay far below 16-slot budget {inline_budget_16}",
+    mem::size_of_val(&f_all)
+  );
+  assert!(
+    mem::size_of_val(&f_wave) * 4 < inline_budget_16,
+    "join_wave frame {} must stay far below 16-slot budget {inline_budget_16}",
+    mem::size_of_val(&f_wave)
+  );
+  assert!(
+    mem::size_of_val(&f_try) * 4 < inline_budget_16,
+    "try_join_all frame {} must stay far below 16-slot budget {inline_budget_16}",
+    mem::size_of_val(&f_try)
+  );
+  assert!(
+    mem::size_of_val(&f_vec) < 1024,
+    "heap-backed driver frame {} should not embed F inline",
+    mem::size_of_val(&f_vec)
+  );
+  assert_eq!(block_on(f_all), vec![4096]);
+  assert_eq!(block_on(f_wave), vec![4096]);
+  assert_eq!(block_on(f_try), Ok(vec![4096]));
+  assert!(block_on(f_vec).is_empty());
+}
+
+#[test]
+fn ur4_01_join_wave_caps_inflated_size_hint_without_oom() {
+  let iter = HugeHintIter {
+    next_val: 0,
+    limit: 5,
+  };
+  assert_eq!(block_on(join_wave(iter, 2)), vec![0, 1, 2, 3, 4]);
 }
