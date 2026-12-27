@@ -384,12 +384,14 @@ impl<T: 'static> Sharded<T> {
   }
 
   /// Publishes the shutdown flag once, before any wake.
+  #[cfg(feature = "test-support")]
   #[doc(hidden)]
   pub fn __request_stop(&mut self) {
     self.request_stop();
   }
 
   /// Queues a closure on `core` and returns its raw join handle.
+  #[cfg(feature = "test-support")]
   #[doc(hidden)]
   pub fn __spawn_shard_call<F, R>(&self, core: usize, f: F) -> Result<RemoteJoinHandle<Result<R>>>
   where

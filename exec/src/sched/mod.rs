@@ -9,6 +9,7 @@
 mod group;
 mod preempt;
 
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use group::__test_group;
 pub(crate) use group::SchedGroupTable;

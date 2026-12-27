@@ -76,17 +76,9 @@ impl<const CAP: usize> ReadyQueue<CAP> {
   }
 
   /// Number of tasks held in the fixed ring.
-  #[doc(hidden)]
   #[inline]
-  pub fn ring_len(&self) -> usize {
+  fn ring_len(&self) -> usize {
     self.tail.wrapping_sub(self.head) as usize
-  }
-
-  /// Number of tasks linked in the overflow chain.
-  #[doc(hidden)]
-  #[inline]
-  pub fn overflow_len(&self) -> usize {
-    self.overflow_len
   }
 
   /// Appends `hdr` at the FIFO end.
@@ -127,6 +119,7 @@ impl<const CAP: usize> ReadyQueue<CAP> {
   }
 
   /// Removes the oldest task in strict FIFO order.
+  #[cfg(feature = "test-support")]
   #[doc(hidden)]
   pub fn pop_fifo(&mut self) -> Option<NonNull<TaskHdr>> {
     pop_ring_fifo(

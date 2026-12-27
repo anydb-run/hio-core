@@ -158,7 +158,7 @@ pub use shm_slab::{
 pub use sleep_gate::{STATE_ARMED, STATE_IDLE, STATE_PENDING, STATE_SIGNALED, SleepGate};
 pub use spsc_ring::{LazySpscRing, SpscRing};
 
-#[cfg(all(feature = "std", feature = "shm"))]
+#[cfg(all(feature = "test-support", feature = "std", feature = "shm"))]
 #[doc(hidden)]
 pub mod __test_shm {
   pub use crate::{
@@ -168,6 +168,7 @@ pub mod __test_shm {
 }
 
 #[cfg(all(
+  feature = "test-support",
   feature = "std",
   any(
     miri,
@@ -208,7 +209,7 @@ pub mod __test_fallback {
   }
 }
 
-#[cfg(all(feature = "std", target_os = "windows"))]
+#[cfg(all(feature = "test-support", feature = "std", target_os = "windows"))]
 #[doc(hidden)]
 pub mod __test_wait_time {
   pub use crate::park_shared::wait_time::{INFINITE_MS, MAX_WAIT, deadline_of, remaining_ms};

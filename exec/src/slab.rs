@@ -643,6 +643,7 @@ impl TaskSlab {
   }
 }
 
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod __test_slab {
   use core::ptr::NonNull;

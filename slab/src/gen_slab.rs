@@ -419,24 +419,6 @@ impl<T> GenSlab<T> {
     }
   }
 
-  #[doc(hidden)]
-  #[inline]
-  pub fn regen_cap(&self) -> usize {
-    self.regen_li.capacity()
-  }
-
-  #[doc(hidden)]
-  #[inline]
-  pub fn regen_len(&self) -> usize {
-    self.regen_li.len()
-  }
-
-  #[doc(hidden)]
-  #[inline]
-  pub fn regen_ptr(&self) -> *const u32 {
-    self.regen_li.as_ptr()
-  }
-
   /// Key of the first live entry at or after slot `start`, if any.
   ///
   /// The scan is linear from `start`, so a caller that walks its slots in order

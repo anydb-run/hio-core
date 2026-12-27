@@ -238,6 +238,7 @@ impl BufPool {
   }
 
   /// White-box probe observing pool lifetime and cached header count.
+  #[cfg(feature = "test-support")]
   #[doc(hidden)]
   #[inline]
   pub fn __probe(&self) -> __PoolProbe {
@@ -375,13 +376,16 @@ impl ReclaimHook for BufPool {
 }
 
 /// Weak observer for white-box header cache tests.
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub struct __PoolProbe(Weak<PoolInner>);
 
 /// Strong handle keeping pool state alive during white-box inspection.
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub struct __PoolHold(Rc<PoolInner>);
 
+#[cfg(feature = "test-support")]
 impl __PoolProbe {
   /// Upgrades the probe if the pool state is still alive.
   pub fn upgrade(&self) -> Option<__PoolHold> {
@@ -389,6 +393,7 @@ impl __PoolProbe {
   }
 }
 
+#[cfg(feature = "test-support")]
 impl __PoolHold {
   /// Returns the live user handle count.
   pub fn handle_cnt(&self) -> usize {

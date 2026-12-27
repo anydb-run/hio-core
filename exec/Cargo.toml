@@ -25,6 +25,7 @@ all-features = true
 [features]
 default = ["std"]
 std = ["hio_trait/std", "hio_slab/std", "hio_queue/std"]
+test-support = []
 
 [dependencies.hio_queue]
 version = "0.2.2"
@@ -87,6 +88,34 @@ required-features = ["std"]
 [[test]]
 name = "ui_bridge"
 required-features = ["std"]
+
+[[test]]
+name = "unit_exec"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_group"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_queue"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_reclaim"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_slab"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_tls"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_waker"
+required-features = ["std", "test-support"]
 
 [[example]]
 name = "exec_loop"

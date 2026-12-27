@@ -427,7 +427,7 @@ impl Drop for RootWake {
   }
 }
 
-#[cfg(feature = "std")]
+#[cfg(all(feature = "test-support", feature = "std"))]
 #[doc(hidden)]
 pub mod __test_exec {
   use alloc::sync::Arc;

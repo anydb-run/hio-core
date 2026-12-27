@@ -4,7 +4,11 @@
 
 use std::{num::NonZeroU64, pin::Pin, ptr::NonNull, task::Waker};
 
-use hio_exec::{NS_PER_TICK, NS_PER_TICK_NZ, TimerNode, TimerWheel, WHEEL_SPAN};
+use hio_exec::{NS_PER_TICK, NS_PER_TICK_NZ, TimerNode, TimerWheel};
+
+fn wheel_span() -> u64 {
+  TimerWheel::new(0).span_ns() / NS_PER_TICK
+}
 
 #[cfg(miri)]
 const BATCH_CNT: usize = 64;
@@ -67,17 +71,8 @@ fn empty_wheel_has_no_deadline() {
 
 #[test]
 fn level_boundary_precision() {
-  let boundary_tick_li = [
-    1,
-    63,
-    64,
-    4095,
-    4096,
-    262_143,
-    262_144,
-    WHEEL_SPAN - 1,
-    WHEEL_SPAN,
-  ];
+  let span = wheel_span();
+  let boundary_tick_li = [1, 63, 64, 4095, 4096, 262_143, 262_144, span - 1, span];
   for tick in boundary_tick_li {
     let deadline_ns = tick * NS_PER_TICK;
     let mut wheel = TimerWheel::new(0);
@@ -93,13 +88,14 @@ fn level_boundary_precision() {
 
 #[test]
 fn ultra_long_replay() {
-  let deadline_tick = 3 * WHEEL_SPAN + 12_345;
+  let span = wheel_span();
+  let deadline_tick = 3 * span + 12_345;
   let deadline_ns = deadline_tick * NS_PER_TICK;
 
   let mut wheel = TimerWheel::new(0);
   let node = Box::pin(TimerNode::new(deadline_ns));
   assert!(arm_node(&mut wheel, raw_node(&node)));
-  let step_ns = (WHEEL_SPAN / 2) * NS_PER_TICK;
+  let step_ns = (span / 2) * NS_PER_TICK;
   let mut now_ns = 0;
   while now_ns + step_ns < deadline_ns {
     now_ns += step_ns;
@@ -122,10 +118,11 @@ fn ultra_long_replay() {
 
 #[test]
 fn ultra_long_no_short_churn() {
+  let span = wheel_span();
   let mut wheel = TimerWheel::new(0);
   assert_eq!(advance_tick(&mut wheel, 1), 0);
 
-  let ultra = Box::pin(TimerNode::new(2 * WHEEL_SPAN * NS_PER_TICK));
+  let ultra = Box::pin(TimerNode::new(2 * span * NS_PER_TICK));
   assert!(arm_node(&mut wheel, raw_node(&ultra)));
 
   let short_tick_li = [2, 10, 64];
@@ -143,7 +140,7 @@ fn ultra_long_no_short_churn() {
   assert!(ultra.is_armed(), "the ultra-long timer stays linked");
   assert_eq!(
     wheel.next_deadline_ns(),
-    Some(WHEEL_SPAN * NS_PER_TICK),
+    Some(span * NS_PER_TICK),
     "short ticks must not detach and re-insert the clamped timer",
   );
   drop(wheel);
@@ -221,7 +218,7 @@ fn aligned_deadline_mixed_level() {
 
 #[test]
 fn aligned_span_deadline_mixed_level() {
-  let deadline_tick = WHEEL_SPAN;
+  let deadline_tick = wheel_span();
   let deadline_ns = deadline_tick * NS_PER_TICK;
   let mut wheel = TimerWheel::new(0);
 
@@ -239,6 +236,7 @@ fn aligned_span_deadline_mixed_level() {
 
 #[test]
 fn random_insert_and_drop_miri() {
+  let span = wheel_span();
   let seed_li = [
     0x2545_f491_4f6c_dd1d_u64,
     0x9e37_79b9_7f4a_7c15,
@@ -251,7 +249,7 @@ fn random_insert_and_drop_miri() {
     for _ in 0..RAND_OP_CNT {
       match lcg_next(&mut state) % 3 {
         0 => {
-          let offset_tick = 1 + lcg_next(&mut state) % (4 * WHEEL_SPAN);
+          let offset_tick = 1 + lcg_next(&mut state) % (4 * span);
           let deadline_tick = wheel.elapsed_tick().saturating_add(offset_tick);
           let node = Box::pin(TimerNode::new(deadline_tick.saturating_mul(NS_PER_TICK)));
           assert!(arm_node(&mut wheel, raw_node(&node)));
@@ -265,7 +263,7 @@ fn random_insert_and_drop_miri() {
           disarm_node(&mut wheel, raw_node(&node_li[idx]));
         }
         _ => {
-          let delta_tick = 1 + lcg_next(&mut state) % WHEEL_SPAN;
+          let delta_tick = 1 + lcg_next(&mut state) % span;
           let now_ns = wheel
             .now_ns()
             .saturating_add(delta_tick.saturating_mul(NS_PER_TICK));
@@ -317,8 +315,9 @@ fn sub_ms_exact_precision() {
 
 #[test]
 fn batch_cascade_crosses_every_level() {
+  let span = wheel_span();
   let mut wheel = TimerWheel::new(0);
-  let tick_li = [1u64, 64, 4096, WHEEL_SPAN - 1];
+  let tick_li = [1u64, 64, 4096, span - 1];
   let node_li: Vec<_> = tick_li
     .iter()
     .map(|&tick| Box::pin(TimerNode::new(tick * NS_PER_TICK)))
@@ -333,7 +332,7 @@ fn batch_cascade_crosses_every_level() {
   assert!(!node_li[2].is_fired());
   assert!(!node_li[3].is_fired());
 
-  let fired = advance(&mut wheel, (WHEEL_SPAN - 1) * NS_PER_TICK);
+  let fired = advance(&mut wheel, (span - 1) * NS_PER_TICK);
   assert_eq!(fired, 2);
   assert!(node_li[2].is_fired());
   assert!(node_li[3].is_fired());
@@ -369,7 +368,7 @@ fn thousand_timer_on_one_tick_fire_once() {
 fn configurable_tick_preserves_layout_and_rounds_up() {
   let wheel = TimerWheel::with_tick_ns(0, NonZeroU64::new(250_000).unwrap());
   assert_eq!(wheel.tick_ns(), 250_000);
-  assert_eq!(wheel.span_ns(), WHEEL_SPAN * 250_000);
+  assert_eq!(wheel.span_ns(), wheel_span() * 250_000);
   assert_eq!(
     TimerWheel::with_tick_ns(0, NS_PER_TICK_NZ).tick_ns(),
     NS_PER_TICK

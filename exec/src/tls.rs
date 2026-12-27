@@ -169,6 +169,7 @@ fn take_next(cell: &Cell<u64>) -> u64 {
 ///
 /// The slot is initialized on first access by the core that owns it and never
 /// moves, so a firmware can place it in a static array indexed by core id.
+#[cfg(any(not(feature = "std"), feature = "test-support"))]
 pub struct BareCoreTlsSlot {
   /// State of the owning core, already initialized in static memory.
   state: ExecTlsState,
@@ -177,8 +178,10 @@ pub struct BareCoreTlsSlot {
 // SAFETY: the platform contract is that only the owning core ever reaches a
 // slot, and every field is single-thread state. Publishing the slot in a static
 // therefore never lets two cores share one `ExecTlsState`.
+#[cfg(any(not(feature = "std"), feature = "test-support"))]
 unsafe impl Sync for BareCoreTlsSlot {}
 
+#[cfg(any(not(feature = "std"), feature = "test-support"))]
 impl BareCoreTlsSlot {
   /// Creates the initialized state of one core in static memory.
   #[inline]
@@ -195,6 +198,7 @@ impl BareCoreTlsSlot {
   }
 }
 
+#[cfg(any(not(feature = "std"), feature = "test-support"))]
 impl Default for BareCoreTlsSlot {
   #[inline]
   fn default() -> Self {
@@ -261,6 +265,7 @@ std::thread_local! {
 }
 
 /// Callback that names the running bare core and hands out its TLS slot.
+#[cfg(any(not(feature = "std"), feature = "test-support"))]
 #[derive(Clone, Copy)]
 pub(crate) struct BareTlsHook {
   /// Returns the running core identifier.
@@ -297,6 +302,7 @@ pub fn register_bare_tls_hook(
 }
 
 /// Resolves the slot of the calling core from a registered hook or a fallback.
+#[cfg(any(not(feature = "std"), feature = "test-support"))]
 #[inline]
 fn resolve_slot(hook: Option<BareTlsHook>, fallback: *mut BareCoreTlsSlot) -> *mut BareCoreTlsSlot {
   match hook {
@@ -321,6 +327,7 @@ fn bare_slot() -> *mut BareCoreTlsSlot {
   resolve_slot(Some(unsafe { *hook }), fallback)
 }
 
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod __test_tls {
   use super::{

@@ -472,6 +472,7 @@ impl<T: ReclaimHook + ?Sized> ReclaimHook for WeakReclaim<T> {
   }
 }
 
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod __test_reclaim {
   pub use super::ReclaimHookList;

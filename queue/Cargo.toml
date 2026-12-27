@@ -28,6 +28,7 @@ default = ["std", "shm"]
 std = ["hio_trait/std", "thiserror?/std", "dep:libc", "dep:ihash", "ihash?/std"]
 shm = ["dep:thiserror"]
 spin-stats = ["std"]
+test-support = []
 
 [dependencies.thiserror]
 version = "2.0.21"
@@ -83,6 +84,18 @@ required-features = ["std", "shm"]
 [[test]]
 name = "shm_slab"
 required-features = ["std", "shm"]
+
+[[test]]
+name = "unit_fallback_impl"
+required-features = ["std", "test-support"]
+
+[[test]]
+name = "unit_shm_ring_hdr"
+required-features = ["std", "shm", "test-support"]
+
+[[test]]
+name = "unit_wait_time"
+required-features = ["std", "test-support"]
 
 [[example]]
 name = "shm_ring"

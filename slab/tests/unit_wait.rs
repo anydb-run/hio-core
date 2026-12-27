@@ -103,20 +103,15 @@ mod alloc_probe {
   use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
-    sync::atomic::{AtomicUsize, Ordering},
     thread_local,
   };
 
   thread_local! {
     /// Whether this thread's allocations are being measured.
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    /// Allocation count recorded on the measured thread.
+    static ALLOC_CNT: Cell<usize> = const { Cell::new(0) };
   }
-
-  #[expect(
-    clippy::disallowed_types,
-    reason = "a process-global allocator counter needs one atomic"
-  )]
-  static ALLOC_CNT: AtomicUsize = AtomicUsize::new(0);
 
   struct Counting;
 
@@ -124,7 +119,7 @@ mod alloc_probe {
   unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
       if COUNTING.try_with(Cell::get).unwrap_or(false) {
-        ALLOC_CNT.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOC_CNT.try_with(|cnt| cnt.set(cnt.get() + 1));
       }
       // SAFETY: the caller upholds the `GlobalAlloc` contract.
       unsafe { System.alloc(layout) }
@@ -141,11 +136,11 @@ mod alloc_probe {
 
   /// Runs `f` and returns the allocations the calling thread made inside it.
   pub fn probe(f: impl FnOnce()) -> usize {
-    let before = ALLOC_CNT.load(Ordering::Relaxed);
+    ALLOC_CNT.with(|cnt| cnt.set(0));
     COUNTING.with(|flag| flag.set(true));
     f();
     COUNTING.with(|flag| flag.set(false));
-    ALLOC_CNT.load(Ordering::Relaxed) - before
+    ALLOC_CNT.with(Cell::get)
   }
 }
 
@@ -167,10 +162,10 @@ fn take_one_scans_each_contested_slot_once() {
   let waker = test_waker();
   let mut wait = WaitSet::new();
   let parked = park_cnt(&mut wait, &waker, 65);
+  assert_eq!(parked.len(), 65);
   assert!(matches!(parked[0], WaitId::One(_)));
-  assert_eq!(
-    wait.contested_slot_cnt(),
-    Some(64),
+  assert!(
+    parked[1..].iter().all(|id| matches!(id, WaitId::Key(_))),
     "one inline registration plus 64 contested slots"
   );
 

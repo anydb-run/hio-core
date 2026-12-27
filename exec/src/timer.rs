@@ -31,6 +31,7 @@ pub use entry::{
   set_wall_clock_us, try_set_wall_clock_us, try_wall_clock_ms, try_wall_clock_us, wall_clock_ms,
   wall_clock_us,
 };
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use reclaim::__test_reclaim;
 pub use reclaim::{RECLAIM_INTERVAL_NS, ReclaimId, ReclaimSlot, WakeHookId, WeakReclaim};
@@ -38,7 +39,5 @@ pub(crate) use reclaim::{ReclaimHookList, WakeHookList};
 pub use slot::TimerSlot;
 pub use wait::{Deadline, Elapsed, Interval, Sleep, Timeout};
 pub(crate) use wait::{SleepPhase, SleepSpec, SleepWheel};
-#[doc(hidden)]
-pub use wheel::WHEEL_SPAN;
 pub use wheel::{NS_PER_TICK, NS_PER_TICK_NZ, TimerNode, TimerStat, TimerWheel};
 pub(crate) use wheel::{node_deadline_ns_set, node_mark_fired_immediate, node_take_waker};

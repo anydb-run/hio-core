@@ -629,6 +629,7 @@ impl Drop for WakeDrainQueue {
   }
 }
 
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod __test_waker {
   use core::{ptr, sync::atomic::Ordering};

@@ -200,11 +200,9 @@ impl PageArena {
 
 /// Absolute bounds of the first whole base page inside `off..off + len`.
 ///
-/// Returns `None` when the range covers no whole page. `page` is a parameter
-/// rather than a process lookup so the 4 KB and 16 KB cases stay deterministic
-/// in tests; [`PageArena::discard_range`] passes [`page_byte`].
+/// Returns `None` when the range covers no whole page.
 #[inline]
-pub(crate) fn discard_span(off: usize, len: usize, page: usize) -> Option<(usize, usize)> {
+fn discard_span(off: usize, len: usize, page: usize) -> Option<(usize, usize)> {
   let head = sys::round_up_with(off, page);
   let tail = sys::round_down_with(off.saturating_add(len), page);
   (head < tail).then_some((head, tail))
@@ -212,30 +210,13 @@ pub(crate) fn discard_span(off: usize, len: usize, page: usize) -> Option<(usize
 
 /// Absolute bounds of every whole base page overlapping `off..off + len`.
 #[inline]
-pub(crate) fn reuse_span(
-  off: usize,
-  len: usize,
-  page: usize,
-  limit: usize,
-) -> Option<(usize, usize)> {
+fn reuse_span(off: usize, len: usize, page: usize, limit: usize) -> Option<(usize, usize)> {
   if len == 0 {
     return None;
   }
   let head = sys::round_down_with(off, page);
   let tail = sys::round_up_with(off.saturating_add(len), page).min(limit);
   (head < tail).then_some((head, tail))
-}
-
-#[doc(hidden)]
-#[inline]
-pub fn __discard_span(off: usize, len: usize, page: usize) -> Option<(usize, usize)> {
-  discard_span(off, len, page)
-}
-
-#[doc(hidden)]
-#[inline]
-pub fn __reuse_span(off: usize, len: usize, page: usize, limit: usize) -> Option<(usize, usize)> {
-  reuse_span(off, len, page, limit)
 }
 
 impl Drop for PageArena {

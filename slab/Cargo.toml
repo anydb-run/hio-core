@@ -28,6 +28,7 @@ default = ["std"]
 std = ["hio_trait/std"]
 # Adds the backend-generic idle batch watch set over `PagedGenSlab`.
 idle = ["hio_trait/idle"]
+test-support = []
 
 [dependencies.hio_trait]
 path = "../trait"
@@ -39,3 +40,7 @@ workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
+
+[[test]]
+name = "unit_paged_gen"
+required-features = ["test-support"]

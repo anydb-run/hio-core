@@ -26,6 +26,7 @@ all-features = true
 [features]
 default = ["std"]
 std = ["hio_trait/std", "thiserror/std"]
+test-support = []
 
 [dependencies.thiserror]
 version = "2.0.21"
@@ -58,3 +59,7 @@ version = "0.1.0"
 name = "r37b02"
 harness = false
 required-features = ["std"]
+
+[[test]]
+name = "unit_pool"
+required-features = ["test-support"]

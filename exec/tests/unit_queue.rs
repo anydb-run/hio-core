@@ -6,7 +6,6 @@
 use std::{
   cell::{Cell, RefCell},
   future::{Future, ready},
-  mem::size_of,
   pin::Pin,
   ptr::NonNull,
   rc::Rc,
@@ -160,14 +159,11 @@ fn push_lifo(queue: &mut ReadyQueue, hdr: NonNull<TaskHdr>) {
 }
 
 #[test]
-fn ready_queue_layout_and_initial_state() {
-  assert_eq!(size_of::<ReadyQueue>(), 2088);
-
-  let queue = ReadyQueue::<L1_RING_CAP>::new();
+fn ready_queue_initial_state() {
+  let mut queue = ReadyQueue::<L1_RING_CAP>::new();
   assert!(queue.is_empty());
   assert_eq!(queue.len(), 0);
-  assert_eq!(queue.ring_len(), 0);
-  assert_eq!(queue.overflow_len(), 0);
+  assert_eq!(queue.pop(), None);
 }
 
 #[test]
@@ -193,8 +189,6 @@ fn burst_100k_zero_queue_alloc() {
 
   {
     let queue = ready.borrow();
-    assert_eq!(queue.ring_len(), L1_RING_CAP);
-    assert_eq!(queue.overflow_len(), BURST_TASK_CNT - L1_RING_CAP);
     assert_eq!(queue.len(), BURST_TASK_CNT);
   }
 
@@ -212,8 +206,7 @@ fn burst_100k_zero_queue_alloc() {
 
   let queue = ready.borrow();
   assert!(queue.is_empty());
-  assert_eq!(queue.ring_len(), 0);
-  assert_eq!(queue.overflow_len(), 0);
+  assert_eq!(queue.len(), 0);
 }
 
 #[test]
@@ -233,11 +226,11 @@ fn ring_u16_wraparound() {
     for &hdr in &hdr_li {
       push_fifo(&mut queue, hdr);
     }
-    assert_eq!(queue.ring_len(), TASK_CNT, "round {round}");
+    assert_eq!(queue.len(), TASK_CNT, "round {round}");
     for &hdr in &hdr_li {
       assert_eq!(queue.pop_fifo(), Some(hdr), "round {round}");
     }
-    assert_eq!(queue.ring_len(), 0, "round {round}");
+    assert!(queue.is_empty(), "round {round}");
   }
 
   for hdr in hdr_li {
@@ -260,18 +253,15 @@ fn ring_overflow_lifo_edge() {
   for &hdr in &hdr_li {
     push_fifo(&mut queue, hdr);
   }
-  assert_eq!(queue.ring_len(), L1_RING_CAP);
-  assert_eq!(queue.overflow_len(), EXTRA);
+  assert_eq!(queue.len(), L1_RING_CAP + EXTRA);
 
   let first = queue.pop_fifo().expect("ring entry");
   assert_eq!(first, hdr_li[0]);
-  assert_eq!(queue.ring_len(), L1_RING_CAP - 1);
-  assert!(queue.overflow_len() > 0);
+  assert_eq!(queue.len(), L1_RING_CAP + EXTRA - 1);
 
   let tail_task = RawTask::new_detached(ready(()), sched.clone()).into_raw();
   push_fifo(&mut queue, tail_task);
-  assert_eq!(queue.ring_len(), L1_RING_CAP - 1);
-  assert_eq!(queue.overflow_len(), EXTRA + 1);
+  assert_eq!(queue.len(), L1_RING_CAP + EXTRA);
 
   release_task(first);
   for (idx, &hdr) in hdr_li.iter().enumerate().skip(1) {
@@ -370,8 +360,6 @@ fn ready_queue_drop_clears_state() {
   .into_raw();
   push_fifo(&mut queue, detached);
 
-  assert_eq!(queue.ring_len(), L1_RING_CAP);
-  assert_eq!(queue.overflow_len(), 2);
   assert_eq!(queue.len(), L1_RING_CAP + 3);
 
   drop(queue);

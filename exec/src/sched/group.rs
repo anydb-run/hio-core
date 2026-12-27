@@ -337,6 +337,7 @@ impl SchedGroupTable {
   }
 }
 
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod __test_group {
   use core::num::NonZeroU32;

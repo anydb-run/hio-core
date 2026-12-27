@@ -363,6 +363,7 @@ impl Deref for WakerRef<'_> {
 
 mod inbox;
 
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use inbox::__test_waker;
 pub use inbox::{WakeDrainQueue, WakeReturn};

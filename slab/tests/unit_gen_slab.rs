@@ -73,37 +73,77 @@ fn a_partial_rebuild_keeps_the_untouched_tail() {
   );
 }
 
-/// Rebuilding the last recorded index empties the record but keeps its buffer,
-/// and an empty drain touches neither.
+/// Thread-local allocator probe measuring allocations on the calling thread.
+mod alloc_probe {
+  use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    thread_local,
+  };
+
+  thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_CNT: Cell<usize> = const { Cell::new(0) };
+  }
+
+  struct Counting;
+
+  // SAFETY: every method forwards to `System` with the caller's layout unchanged.
+  unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+      if COUNTING.try_with(Cell::get).unwrap_or(false) {
+        let _ = ALLOC_CNT.try_with(|cnt| cnt.set(cnt.get() + 1));
+      }
+      // SAFETY: the caller upholds the `GlobalAlloc` contract.
+      unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+      // SAFETY: the caller upholds the `GlobalAlloc` contract.
+      unsafe { System.dealloc(ptr, layout) }
+    }
+  }
+
+  #[global_allocator]
+  static ALLOC: Counting = Counting;
+
+  /// Runs `f` and returns the allocations the calling thread made inside it.
+  pub fn probe(f: impl FnOnce()) -> usize {
+    ALLOC_CNT.with(|cnt| cnt.set(0));
+    COUNTING.with(|flag| flag.set(true));
+    f();
+    COUNTING.with(|flag| flag.set(false));
+    ALLOC_CNT.with(Cell::get)
+  }
+}
+
+/// Rebuilding a warmed table reuses its internal buffers without allocating,
+/// and an empty drain neither allocates nor advances any slot generation.
 #[test]
 fn the_record_reuses_its_buffer_across_clears() {
   let mut slab = GenSlab::new();
-  for val in 0..8u8 {
-    slab.insert(val);
+  for _ in 0..2 {
+    for val in 0..8u8 {
+      slab.insert(val);
+    }
+    drop(slab.drain());
   }
-  drop(slab.drain());
-  let cap = slab.regen_cap();
-  assert!(cap >= 8, "the record covers every cleared slot");
 
-  // Re-appending every recorded index exhausts the record.
-  for val in 0..8u8 {
-    slab.insert(val);
-  }
-  assert_eq!(slab.regen_len(), 0, "the record holds no pending index");
-  assert_eq!(
-    slab.regen_cap(),
-    cap,
-    "emptying the record keeps its buffer"
-  );
-
-  // Refilling the record reuses the same buffer, and an empty table neither
-  // allocates nor rewrites it.
-  drop(slab.drain());
-  let ptr = slab.regen_ptr();
-  let len = slab.regen_len();
-  drop(slab.drain());
-  assert_eq!(slab.regen_ptr(), ptr, "the buffer stayed in place");
-  assert_eq!(slab.regen_len(), len, "nothing was recorded twice");
+  let allocs = alloc_probe::probe(|| {
+    for val in 0..8u8 {
+      let key = slab.insert(val);
+      assert_eq!(key.r#gen, 3);
+    }
+    drop(slab.drain());
+    // An empty drain must neither allocate nor double-step recorded generations.
+    drop(slab.drain());
+    for val in 0..8u8 {
+      let key = slab.insert(val);
+      assert_eq!(key.r#gen, 4);
+    }
+  });
+  assert_eq!(allocs, 0, "warmed drain/refill cycles must not allocate");
+  assert_eq!(slab.slot_cnt(), 8);
 }
 
 /// A scan from a start slot visits each later slot once and reports the key.

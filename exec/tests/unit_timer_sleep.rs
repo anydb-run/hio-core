@@ -21,10 +21,14 @@ use std::{
 
 use hio_exec::{
   CoreContext, Deadline, ExecError, NS_PER_TICK, RECLAIM_INTERVAL_NS, ReclaimId, Sleep, TimerNode,
-  WHEEL_SPAN, interval, register_reclaim, sleep, sleep_until, spawn_local, timeout, timeout_at,
+  TimerWheel, interval, register_reclaim, sleep, sleep_until, spawn_local, timeout, timeout_at,
   try_register_reclaim, try_spawn_local, unregister_reclaim,
 };
 use hio_trait::{IoError, ReclaimHook};
+
+fn wheel_span() -> u64 {
+  TimerWheel::new(0).span_ns() / NS_PER_TICK
+}
 
 #[cfg(miri)]
 const RAND_SLEEP_OP_CNT: usize = 120;
@@ -231,6 +235,7 @@ fn u64_max_deadline_fire() {
 
 #[test]
 fn random_sleep_drop_miri() {
+  let span = wheel_span();
   let seed_li = [
     0x2545_f491_4f6c_dd1d_u64,
     0x9e37_79b9_7f4a_7c15,
@@ -246,7 +251,7 @@ fn random_sleep_drop_miri() {
       for _ in 0..RAND_SLEEP_OP_CNT {
         match lcg_next(&mut state) % 4 {
           0 => {
-            let tick = 1 + lcg_next(&mut state) % (2 * WHEEL_SPAN);
+            let tick = 1 + lcg_next(&mut state) % (2 * span);
             let mut sleep_box = Box::new(sleep(Duration::from_nanos(tick * NS_PER_TICK)));
             let _ = poll_box(&mut sleep_box, Waker::noop());
             sleep_li.push(sleep_box);
@@ -263,7 +268,7 @@ fn random_sleep_drop_miri() {
             }
           }
           _ => {
-            now_ns = now_ns.saturating_add((1 + lcg_next(&mut state) % WHEEL_SPAN) * NS_PER_TICK);
+            now_ns = now_ns.saturating_add((1 + lcg_next(&mut state) % span) * NS_PER_TICK);
             ctx.advance_time(now_ns);
           }
         }

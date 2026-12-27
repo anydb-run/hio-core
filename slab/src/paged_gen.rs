@@ -13,10 +13,11 @@
 //! remaining live slots on teardown, verified under Miri.
 
 use alloc::{boxed::Box, vec::Vec};
+#[cfg(feature = "test-support")]
+use core::ops::Range;
 use core::{
   convert::Infallible,
   mem::{MaybeUninit, needs_drop, replace},
-  ops::Range,
 };
 
 use hio_trait::{BitDir, EwmaWatermark};
@@ -122,6 +123,7 @@ impl<T> PagedGenSlab<T> {
   }
 
   /// Creates an empty slab starting at the requested generation floor.
+  #[cfg(feature = "test-support")]
   #[doc(hidden)]
   #[inline]
   pub fn with_gen_floor(floor: u32) -> Self {
@@ -131,6 +133,7 @@ impl<T> PagedGenSlab<T> {
   }
 
   /// Sets slot generations on a live page for white-box wrap verification.
+  #[cfg(feature = "test-support")]
   #[doc(hidden)]
   pub fn set_page_gen(&mut self, page_idx: usize, range: Range<usize>, r#gen: u32) {
     if let Some(page) = self

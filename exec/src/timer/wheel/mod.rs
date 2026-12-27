@@ -30,7 +30,7 @@ pub const NS_PER_TICK_NZ: NonZeroU64 = NonZeroU64::MIN.saturating_add(NS_PER_TIC
 
 const _: () = assert!(NS_PER_TICK > 0);
 /// Ticks covered by the whole wheel before a timer replays.
-pub const WHEEL_SPAN: u64 = 1u64 << (BIT_PER_LEVEL * LEVEL_CNT);
+pub(crate) const WHEEL_SPAN: u64 = 1u64 << (BIT_PER_LEVEL * LEVEL_CNT);
 /// Slot sentinel for sub-tick deadlines tracked outside the bitmap levels.
 const SUB_MS_SLOT: u16 = SLOT_CNT as u16;
 /// Slot index of a node that is not linked in any slot.

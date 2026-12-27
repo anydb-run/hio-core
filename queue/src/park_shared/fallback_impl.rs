@@ -67,6 +67,7 @@ impl ParkBucket {
     }
   }
 
+  #[cfg(feature = "test-support")]
   #[doc(hidden)]
   pub(crate) fn waiter_cnt(&self) -> usize {
     self

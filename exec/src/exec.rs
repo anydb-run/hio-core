@@ -42,7 +42,7 @@ use crate::fast_wake::GatedWake;
 const COOP_BUDGET_NZ: NonZeroU8 = NonZeroU8::MIN.saturating_add(COOP_BUDGET - 1);
 
 const _: () = assert!(COOP_BUDGET > 0);
-#[cfg(feature = "std")]
+#[cfg(all(feature = "test-support", feature = "std"))]
 #[doc(hidden)]
 pub use self::cold_root::__test_exec;
 pub(crate) use self::cold_root::is_root_waker;

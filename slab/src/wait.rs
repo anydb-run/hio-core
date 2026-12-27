@@ -160,13 +160,6 @@ impl WaitSet {
   pub fn scan_lo(&self) -> usize {
     self.scan_lo
   }
-
-  /// Slot capacity allocated in the contested slab, if materialized.
-  #[doc(hidden)]
-  #[inline]
-  pub fn contested_slot_cnt(&self) -> Option<usize> {
-    self.many.as_ref().map(GenSlab::slot_cnt)
-  }
 }
 
 impl Default for WaitSet {

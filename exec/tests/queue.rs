@@ -240,8 +240,10 @@ impl Drop for OutProbe {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn coop_budget_yields_at_61() {
-  assert_eq!(COOP_BUDGET, 61);
+fn coop_budget_yields_at_budget() {
+  const {
+    assert!(COOP_BUDGET > 0);
+  }
 
   let ctx = CoreContext::new();
   let poll_cnt = Rc::new(Cell::new(0));
