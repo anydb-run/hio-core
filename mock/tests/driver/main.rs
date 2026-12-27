@@ -8,11 +8,16 @@ use core::{
 use hio_mock::MockDriver;
 
 mod chaos;
-mod contract;
+mod common;
 mod ext_chaos;
 mod ext_domain_chaos;
+mod fs_contract;
 mod fs_open;
 mod signal;
+mod sock_lifecycle;
+mod stream_pool;
+mod topo_wake;
+mod udp_dgram;
 
 fn poll_once<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
   fut.poll(&mut Context::from_waker(Waker::noop()))
