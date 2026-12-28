@@ -1,3 +1,5 @@
+#[cfg(feature = "std")]
+use super::guard::current_ctx;
 use super::{sched::fresh_now_ns, spawn::spawn_task_in, *};
 
 /// Per-context mutable runtime state, allocated once on the heap.
