@@ -395,8 +395,8 @@ impl MockNet {
   pub(crate) fn uds_pair(&mut self) -> (u64, u64) {
     let first = self.open_ep(Domain::V4, SockType::Stream, SockCfg::new());
     let second = self.open_ep(Domain::V4, SockType::Stream, SockCfg::new());
-    self.bind_stream_local(first, dummy_addr());
-    self.bind_stream_local(second, dummy_addr());
+    self.bind_uds_local(first);
+    self.bind_uds_local(second);
     self.link_pair(first, second);
     (first, second)
   }
@@ -408,7 +408,7 @@ impl MockNet {
       return Err(err(io::ErrorKind::AddrInUse, TXT_ADDR_IN_USE));
     }
     let ep_id = self.open_ep(Domain::V4, SockType::Stream, SockCfg::new());
-    self.bind_stream_local(ep_id, dummy_addr());
+    self.bind_uds_local(ep_id);
     if let Some(ep) = self.ep_map.get_mut(&ep_id)
       && let EpKind::Stream(end) = &mut ep.kind
     {
@@ -437,9 +437,9 @@ impl MockNet {
       return Err(err(io::ErrorKind::ConnectionRefused, TXT_REFUSED));
     }
     let cfg = ep.cfg;
-    self.bind_stream_local(ep_id, dummy_addr());
+    self.bind_uds_local(ep_id);
     let server = self.open_ep(Domain::V4, SockType::Stream, cfg);
-    self.bind_stream_local(server, dummy_addr());
+    self.bind_uds_local(server);
     self.link_pair(ep_id, server);
     if let Some(ep) = self.ep_map.get_mut(&listener)
       && let EpKind::Stream(end) = &mut ep.kind

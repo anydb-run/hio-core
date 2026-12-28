@@ -1,30 +1,32 @@
-//! 三态唤醒标志与退避预算的用法。
+//! Usage of the tri-state wake flag and two-stage backoff budget.
 //!
-//! `AwakeFlag` 把「目标已醒」「唤醒在途」「已通知」区分开，`mark_notified`
-//! 的返回值就是发送方是否需要发起系统调用；`Backoff` 给出自旋到让出的推进序列。
+//! `AwakeFlag` distinguishes awake, waking-in-flight, and notified states; the
+//! return value of `mark_notified` tells the sender whether a syscall is needed,
+//! while `Backoff` drives the progression from spinning to yielding.
 
 use hio_queue::{AwakeFlag, Backoff, BackoffCfg};
 
 fn main() {
   let flag = AwakeFlag::new();
-  // 目标是清醒的：调用方无需系统调用。
+  // Target is already awake: caller does not need a syscall.
   assert!(flag.mark_notified());
 
-  // 目标循环入睡前发布 IDLE，并得知是否有与之竞争的唤醒。
+  // Target publishes IDLE before sleeping and observes whether a wake raced.
   let raced = flag.reset_to_idle();
   assert!(raced);
 
-  // 目标被唤醒后清除待处理通知。
+  // Target clears the pending notification once woken.
   flag.set_awake();
 
-  // 两级预算：`spin` 只消耗自旋阶段，跨过自旋上限后由 `snooze` 继续推进到让出阶段。
+  // Two-stage budget: `spin` consumes only the spin phase, then `snooze`
+  // advances past the spin limit into the yield phase.
   let mut backoff = Backoff::with_cfg(BackoffCfg::new(2, 2));
   backoff.spin();
   backoff.spin();
   assert!(!backoff.is_done());
   backoff.snooze();
   assert!(backoff.is_done());
-  // 预算耗尽后继续调用只让出线程，不再推进步数，调用方循环不会卡死。
+  // Once exhausted, further `snooze` calls only yield without advancing steps.
   backoff.snooze();
   assert!(backoff.is_done());
 }

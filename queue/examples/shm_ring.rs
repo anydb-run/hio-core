@@ -1,7 +1,8 @@
-//! 在进程内可写切片上初始化共享内存环。
+//! Initializes a shared-memory ring inside an in-process writable byte slice.
 //!
-//! 真实跨进程场景里这块内存来自 `mmap` 或 `MapViewOfFile`；这里用 128 字节
-//! 对齐的栈缓冲区演示同一套 `init_in_slice` / `attach_raw` 接口。
+//! In real cross-process deployments this memory comes from `mmap` or
+//! `MapViewOfFile`; here a 128-byte aligned stack buffer demonstrates the same
+//! `init_in_slice` / `attach_raw` API.
 
 use core::mem::MaybeUninit;
 

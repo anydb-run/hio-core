@@ -6,7 +6,7 @@
 //! deterministic and `!Send + !Sync`, so it runs unchanged under Miri.
 
 use std::{
-  collections::VecDeque,
+  collections::{BTreeSet, VecDeque},
   io,
   net::{Ipv4Addr, Ipv6Addr, SocketAddr},
   path::PathBuf,
@@ -286,17 +286,23 @@ fn port_key(addr: SocketAddr) -> (bool, u16) {
   (addr.is_ipv4(), addr.port())
 }
 
-/// Appends `ep_id` to its port bucket, keeping each list in ascending id order.
-fn port_push(map: &mut HashMap<(bool, u16), Vec<u64>>, ep_id: u64, addr: SocketAddr) {
-  map.entry(port_key(addr)).or_default().push(ep_id);
+/// Appends `ep_id` to its port bucket, skipping unbound port `0`.
+fn port_push(map: &mut HashMap<(bool, u16), BTreeSet<u64>>, ep_id: u64, addr: SocketAddr) {
+  if addr.port() == 0 {
+    return;
+  }
+  map.entry(port_key(addr)).or_default().insert(ep_id);
 }
 
-/// Removes `ep_id` from its port bucket, dropping a bucket that became empty.
-fn port_remove(map: &mut HashMap<(bool, u16), Vec<u64>>, ep_id: u64, addr: SocketAddr) {
+/// Removes `ep_id` from its port bucket in O(log K), dropping a bucket that became empty.
+fn port_remove(map: &mut HashMap<(bool, u16), BTreeSet<u64>>, ep_id: u64, addr: SocketAddr) {
+  if addr.port() == 0 {
+    return;
+  }
   let key = port_key(addr);
-  if let Some(li) = map.get_mut(&key) {
-    li.retain(|&id| id != ep_id);
-    if li.is_empty() {
+  if let Some(set) = map.get_mut(&key) {
+    set.remove(&ep_id);
+    if set.is_empty() {
       map.remove(&key);
     }
   }
@@ -313,9 +319,9 @@ fn addr_overlap(a: SocketAddr, b: SocketAddr) -> bool {
 pub(crate) struct MockNet {
   ep_map: HashMap<u64, MockEp>,
   /// `(is_v4, port)` -> bound stream endpoint ids.
-  tcp_port_map: HashMap<(bool, u16), Vec<u64>>,
+  tcp_port_map: HashMap<(bool, u16), BTreeSet<u64>>,
   /// `(is_v4, port)` -> bound datagram endpoint ids.
-  udp_port_map: HashMap<(bool, u16), Vec<u64>>,
+  udp_port_map: HashMap<(bool, u16), BTreeSet<u64>>,
   next_ep_id: u64,
   pipe_li: Vec<StreamPipe>,
   vacant_pipe_li: Vec<usize>,
@@ -571,6 +577,13 @@ impl MockNet {
     if let Some(ep) = self.ep_map.get_mut(&ep_id) {
       ep.local_addr = Some(addr);
       port_push(&mut self.tcp_port_map, ep_id, addr);
+    }
+  }
+
+  /// Records `dummy_addr()` on a UDS endpoint without inserting port `0` into `tcp_port_map`.
+  fn bind_uds_local(&mut self, ep_id: u64) {
+    if let Some(ep) = self.ep_map.get_mut(&ep_id) {
+      ep.local_addr = Some(dummy_addr());
     }
   }
 
