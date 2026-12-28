@@ -368,7 +368,7 @@ impl<D: IoDriver, C: Clock> ExecutorWithClock<D, C> {
         continue;
       }
       #[cfg(feature = "std")]
-      let check_wall = !self.ctx.is_wall_stale();
+      let check_wall = !self.ctx.is_wall_pinned() && !self.ctx.is_wall_stale();
       #[cfg(feature = "std")]
       let park_start_ns = if check_wall {
         now_before_park.unwrap_or_else(|| self.ctx.cached_now_ns_raw())

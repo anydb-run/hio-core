@@ -11,9 +11,9 @@ use std::{
 
 use hio_exec::{
   CoreContext, Deadline, ExecError, Executor, TimerSlot, WakeHookId, now_ms, now_ns,
-  register_wake_hook, set_wall_clock_us, sleep, try_now_ms, try_now_ns, try_register_wake_hook,
-  try_set_wall_clock_us, try_wall_clock_ms, try_wall_clock_us, unregister_wake_hook, wall_clock_ms,
-  wall_clock_us,
+  register_wake_hook, reset_wall_clock, set_wall_clock_us, sleep, try_now_ms, try_now_ns,
+  try_register_wake_hook, try_reset_wall_clock, try_set_wall_clock_us, try_wall_clock_ms,
+  try_wall_clock_us, unregister_wake_hook, wall_clock_ms, wall_clock_us,
 };
 use hio_mock::MockDriver;
 use hio_trait::DriverCfg;
@@ -25,6 +25,7 @@ fn free_clock_and_wake_hook_fail_without_entered_context() {
   assert_eq!(try_wall_clock_us(), Err(ExecError::NoExecutor));
   assert_eq!(try_wall_clock_ms(), Err(ExecError::NoExecutor));
   assert_eq!(try_set_wall_clock_us(100), Err(ExecError::NoExecutor));
+  assert_eq!(try_reset_wall_clock(), Err(ExecError::NoExecutor));
   assert_eq!(
     try_register_wake_hook(Rc::new(|| {})),
     Err(ExecError::NoExecutor)
@@ -85,8 +86,10 @@ fn monotonic_and_lazy_wall_clock_cache() {
   ctx.advance_time(12_000_000);
   assert_eq!(now_ns(), 12_000_000);
   assert_eq!(now_ms(), 12);
+  assert!(!ctx.is_wall_pinned());
 
   set_wall_clock_us(5_000_000);
+  assert!(ctx.is_wall_pinned());
   assert_eq!(wall_clock_us(), 5_000_000);
   assert_eq!(wall_clock_ms(), 5_000);
 
@@ -95,11 +98,21 @@ fn monotonic_and_lazy_wall_clock_cache() {
   assert_eq!(wall_clock_us(), 5_250_000);
   assert_eq!(wall_clock_ms(), 5_250);
 
-  // Past 1 second threshold: resyncs to host UNIX epoch wall clock.
+  // Past 1 second threshold: an explicit pin keeps advancing without resetting to host time.
+  ctx.advance_time(1_500_000_000);
+  assert_eq!(wall_clock_us(), 6_488_000);
+
+  // Clearing the pin restores automatic host-clock calibration and 1s resync.
+  reset_wall_clock();
+  assert!(!ctx.is_wall_pinned());
   #[cfg(not(miri))]
   {
-    ctx.advance_time(1_500_000_000);
-    assert!(wall_clock_us() > 1_000_000_000_000);
+    let host_us = wall_clock_us();
+    assert!(host_us > 1_000_000_000_000);
+    ctx.advance_time(2_000_000_000);
+    assert_eq!(wall_clock_us(), host_us + 500_000);
+    ctx.advance_time(2_600_000_000);
+    assert_ne!(wall_clock_us(), host_us + 1_100_000);
   }
 }
 
@@ -162,8 +175,11 @@ fn executor_marks_wall_clock_stale_after_park() {
     sleep(Duration::from_millis(2)).await;
     assert_eq!(wall_clock_us(), 44_000);
 
-    // Crossing the 1s resync interval invalidates the cache even with 1ms mock ticks.
+    // Crossing the 1s resync interval keeps an explicit pin monotonic until reset.
     sleep(Duration::from_millis(1_050)).await;
+    assert_eq!(wall_clock_us(), 1_094_000);
+
+    reset_wall_clock();
     #[cfg(not(miri))]
     assert!(wall_clock_us() > 1_000_000_000_000);
   });

@@ -54,6 +54,9 @@ pub(crate) struct CoreInner {
   /// Marked dirty after reactor park so the next explicit read resynchronizes.
   #[cfg(feature = "std")]
   pub(crate) wall_stale: Cell<bool>,
+  /// Marked when [`CoreContext::set_wall_clock_us`] pins an explicit override.
+  #[cfg(feature = "std")]
+  pub(crate) wall_pinned: Cell<bool>,
   /// Anchor that maps an `Instant` deadline onto the wheel timeline.
   #[cfg(feature = "std")]
   pub(crate) clock_anchor: Cell<Option<(Instant, u64)>>,
@@ -161,7 +164,9 @@ fn system_epoch_us() -> u64 {
 pub(super) fn wall_clock_us_inner(inner: &CoreInner) -> u64 {
   let now_ns = fresh_now_ns(inner);
   let elapsed_ns = now_ns.saturating_sub(inner.wall_mono_ns.get());
-  if inner.wall_stale.replace(false) || elapsed_ns >= RECLAIM_INTERVAL_NS {
+  if !inner.wall_pinned.get()
+    && (inner.wall_stale.replace(false) || elapsed_ns >= RECLAIM_INTERVAL_NS)
+  {
     let epoch_us = system_epoch_us();
     inner.wall_epoch_us.set(epoch_us);
     inner.wall_mono_ns.set(now_ns);
@@ -172,6 +177,9 @@ pub(super) fn wall_clock_us_inner(inner: &CoreInner) -> u64 {
 }
 
 /// Anchors the cached wall clock to `epoch_us` at the current monotonic reading.
+///
+/// While pinned, park and reclaim boundaries advance deterministically via the
+/// monotonic clock without resetting back to host `SystemTime`.
 #[cfg(feature = "std")]
 #[inline]
 pub(super) fn set_wall_clock_us_inner(inner: &CoreInner, epoch_us: u64) {
@@ -179,6 +187,15 @@ pub(super) fn set_wall_clock_us_inner(inner: &CoreInner, epoch_us: u64) {
   inner.wall_epoch_us.set(epoch_us);
   inner.wall_mono_ns.set(now_ns);
   inner.wall_stale.set(false);
+  inner.wall_pinned.set(true);
+}
+
+/// Clears any explicit wall-clock pin and marks the cache stale for host resync.
+#[cfg(feature = "std")]
+#[inline]
+pub(super) fn reset_wall_clock_inner(inner: &CoreInner) {
+  inner.wall_pinned.set(false);
+  inner.wall_stale.set(true);
 }
 
 impl CoreContext {
@@ -229,6 +246,8 @@ impl CoreContext {
       wall_mono_ns: Cell::new(now_ns),
       #[cfg(feature = "std")]
       wall_stale: Cell::new(true),
+      #[cfg(feature = "std")]
+      wall_pinned: Cell::new(false),
       #[cfg(feature = "std")]
       clock_anchor: Cell::new(None),
       time_src: RefCell::new(None),
@@ -347,6 +366,30 @@ impl CoreContext {
   #[inline]
   pub fn set_wall_clock_us(&self, epoch_us: u64) {
     set_wall_clock_us_inner(self.inner(), epoch_us);
+  }
+
+  /// Clears any explicit wall-clock override and restores automatic host resync.
+  #[cfg(feature = "std")]
+  #[inline]
+  pub fn reset_wall_clock(&self) {
+    reset_wall_clock_inner(self.inner());
+  }
+
+  /// Reports whether the wall clock is pinned to an explicit override.
+  #[cfg(feature = "std")]
+  #[inline]
+  pub fn is_wall_pinned(&self) -> bool {
+    self.inner().wall_pinned.get()
+  }
+
+  /// Clears any explicit wall-clock override on the currently entered context.
+  #[cfg(feature = "std")]
+  #[inline]
+  pub(crate) fn try_reset_current_wall_clock() -> Result<(), ExecError> {
+    let ptr = current_ctx().ok_or(ExecError::NoExecutor)?;
+    // SAFETY: an entered context block stays live for the duration of this call.
+    reset_wall_clock_inner(unsafe { ptr.as_ref() });
+    Ok(())
   }
 
   /// Marks the cached wall clock stale after exiting a blocking reactor park.

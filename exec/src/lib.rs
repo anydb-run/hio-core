@@ -121,6 +121,27 @@ pub use timer::{
   set_wall_clock_us, try_set_wall_clock_us, try_wall_clock_ms, try_wall_clock_us, wall_clock_ms,
   wall_clock_us,
 };
+
+/// Restores automatic host wall-clock calibration on the entered context.
+#[cfg(feature = "std")]
+#[inline]
+pub fn try_reset_wall_clock() -> Result<(), ExecError> {
+  CoreContext::try_reset_current_wall_clock()
+}
+
+/// Restores automatic host wall-clock calibration on the entered context.
+///
+/// # Panics
+///
+/// Panics when no context is entered.
+#[cfg(feature = "std")]
+#[inline]
+#[track_caller]
+pub fn reset_wall_clock() {
+  if let Err(err) = try_reset_wall_clock() {
+    panic!("{err}");
+  }
+}
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use tls::__test_tls;

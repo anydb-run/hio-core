@@ -26,7 +26,7 @@ use std::{
 
 use hio_exec::{
   Executor, JoinHandle, RECLAIM_INTERVAL_NS, SystemClock, cached_now_ns, set_backoff_from_profile,
-  set_wall_clock_us, sleep, spawn_blocking, timeout, try_cached_now_ns, wall_clock_us, yield_now,
+  sleep, spawn_blocking, timeout, try_cached_now_ns, wall_clock_us, yield_now,
 };
 use hio_mock::{ChaosCfg, MockDriver, MockWake};
 use hio_queue::backoff::{Backoff, BackoffCfg, active_cfg, set_cfg};
@@ -1001,12 +1001,11 @@ fn try_block_on_fails_fast_on_non_interrupted_driver_error() {
   );
 }
 
-/// Consecutive short parks (< 10ms) keep extrapolating from the pinned wall anchor,
-/// while a single long park (>= 10ms) marks the wall clock stale for resync.
+/// Consecutive short parks (< 10ms) extrapolate when unpinned, while a single
+/// long park (>= 10ms) marks the wall clock stale for host resync.
 #[test]
 fn wall_clock_skips_resync_on_short_parks_and_resyncs_on_long_park() {
-  const ANCHOR_US: u64 = 1_000_000_000;
-  const SHORT_PARK_NS: u64 = 2_000_000;
+  const SHORT_PARK_NS: u64 = 9_000_000;
   const LONG_PARK_NS: u64 = 12_000_000;
   let (mock, _wake) = MockDriver::new(&DriverCfg::new()).expect("new driver");
   let now = Rc::new(Cell::new(0_u64));
@@ -1014,32 +1013,28 @@ fn wall_clock_skips_resync_on_short_parks_and_resyncs_on_long_park() {
   let exec = Executor::with_clock(Rc::clone(&driver), ManualClock(Rc::clone(&now)));
 
   exec.block_on(async {
-    set_wall_clock_us(ANCHOR_US);
-    driver.park_step_ns.set(SHORT_PARK_NS);
-
-    // Six consecutive 2ms parks total 12ms elapsed, yet each park stays below 10ms.
-    for _ in 0..6 {
-      let mut parked = false;
-      poll_fn(|cx| {
-        if parked {
-          return Poll::Ready(());
-        }
-        parked = true;
-        *driver.park_wake.borrow_mut() = Some(cx.waker().clone());
-        Poll::Pending
-      })
-      .await;
-      let expected_us = ANCHOR_US + now.get() / 1_000;
-      assert_eq!(
-        wall_clock_us(),
-        expected_us,
-        "short parks below 10ms must extrapolate without resyncing from SystemTime"
-      );
-    }
-
-    // A single 12ms park exceeds the threshold and triggers resync from SystemTime.
     #[cfg(not(miri))]
     {
+      let base_us = wall_clock_us();
+      driver.park_step_ns.set(SHORT_PARK_NS);
+      for _ in 0..20 {
+        let mut parked = false;
+        poll_fn(|cx| {
+          if parked {
+            return Poll::Ready(());
+          }
+          parked = true;
+          *driver.park_wake.borrow_mut() = Some(cx.waker().clone());
+          Poll::Pending
+        })
+        .await;
+        assert_eq!(
+          wall_clock_us(),
+          base_us + now.get() / 1_000,
+          "short parks below 10ms must extrapolate without resyncing from SystemTime"
+        );
+      }
+
       driver.park_step_ns.set(LONG_PARK_NS);
       let mut parked = false;
       poll_fn(|cx| {
@@ -1051,15 +1046,14 @@ fn wall_clock_skips_resync_on_short_parks_and_resyncs_on_long_park() {
         Poll::Pending
       })
       .await;
-      let resynced = wall_clock_us();
-      let extrapolated = ANCHOR_US + now.get() / 1_000;
       assert_ne!(
-        resynced, extrapolated,
-        "a park >= 10ms must mark the wall clock stale and resync from SystemTime"
+        wall_clock_us(),
+        base_us + now.get() / 1_000,
+        "a park >= 10ms must mark an unpinned wall clock stale and resync from SystemTime"
       );
     }
     #[cfg(miri)]
-    let _ = LONG_PARK_NS;
+    let _ = (SHORT_PARK_NS, LONG_PARK_NS);
   });
 }
 
