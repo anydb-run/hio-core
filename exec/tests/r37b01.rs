@@ -11,7 +11,7 @@ use core::{
 use std::rc::Rc;
 
 use hio_exec::{
-  CoreContext, Executor, RECLAIM_INTERVAL_NS, WeakReclaim, set_preempt_slice_ns, sleep,
+  CoreContext, Executor, RECLAIM_INTERVAL_NS, SchedGroup, WeakReclaim, set_preempt_slice_ns, sleep,
   spawn_local, spawn_local_in, yield_now,
 };
 use hio_mock::{MockDriver, MockWake};
@@ -84,8 +84,8 @@ impl ReclaimHook for NoopHook {
 fn single_to_multi_group_wfq_transition_and_back() {
   let (driver, _wake) = MockDriver::new(&DriverCfg::default()).expect("mock driver");
   let exec = Executor::with_driver_clock(driver);
-  let g1 = hio_exec::SchedGroup::from_raw(1).expect("group 1");
-  let g2 = hio_exec::SchedGroup::from_raw(2).expect("group 2");
+  let g1 = SchedGroup::from_raw(1).expect("group 1");
+  let g2 = SchedGroup::from_raw(2).expect("group 2");
   exec.set_group_share(g1, NonZeroU32::new(1000).expect("non-zero"));
   exec.set_group_share(g2, NonZeroU32::new(200).expect("non-zero"));
 

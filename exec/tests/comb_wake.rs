@@ -1,9 +1,9 @@
 //! Concurrent coalescing wake stress tests for `SlotWake::clear_queued` (`UR6_01`).
-#![allow(
+#![expect(
   clippy::disallowed_types,
   reason = "cross-thread coalescing Waker stress test requires Arc and AtomicBool"
 )]
-#![allow(
+#![expect(
   clippy::disallowed_methods,
   reason = "cross-thread coalescing Waker stress test requires std::thread::spawn"
 )]

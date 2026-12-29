@@ -5,7 +5,7 @@ use core::{
   future::poll_fn,
   hint::black_box,
   pin::pin,
-  task::{Poll, Waker},
+  task::{Context, Poll, Waker},
   time::Duration,
 };
 use std::{
@@ -203,7 +203,7 @@ fn bench_next_wakeup_ns(iters: u64, hooks: usize, cache_slab: bool, arm_timer: b
 
   let mut timer_fut = pin!(sleep(Duration::from_millis(10)));
   if arm_timer {
-    let mut cx = core::task::Context::from_waker(Waker::noop());
+    let mut cx = Context::from_waker(Waker::noop());
     let _ = timer_fut.as_mut().poll(&mut cx);
   }
 

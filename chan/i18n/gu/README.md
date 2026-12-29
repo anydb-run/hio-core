@@ -45,9 +45,9 @@ ${ ./bench.md }
 - `src/mpmc.rs`: મલ્ટિપ્રોડ્યુસર-મલ્ટિપલકન્ઝ્યુમર કન્સ્ટ્રક્ટર, તથા `Ring`, `One`, `Seg`, `SegFifo`, `Null` પ્રકાર-એલિયાસ.
 - `src/flavor.rs` : `Flavor`, `FlavorMp`, `FlavorMc`, `FlavorSelect`, `Single`, `Multi` સ્થિર પ્રકારની વ્યાખ્યા.
 - `src/shared.rs` : `ChanShared` કાર્નેલ, 128-બાઇટ કેશ લાઇનથી ક્યુ અને કોલ્ડ રિફરન્સ કાઉન્ટ અલગ કરે છે.
-- `src/wait/`**: રાહ નોંધપુસ્તક `WaitReg`, અવરોધક નોડ `BlockNode`, ભવિષ્યમાં પિન કરી શકાય તેવું async નોડ `WaitNode` અને ઇનલાઇન `SingleWait`.
+- `src/wait/`: રાહ નોંધપુસ્તક `WaitReg`, અવરોધક નોડ `BlockNode`, ભવિષ્યમાં પિન કરી શકાય તેવું async નોડ `WaitNode` અને ઇનલાઇન `SingleWait`.
 - `src/wait_multi.rs` : મલ્ટિ-વેઇટર રેજિસ્ટ્રી `MultiWait`.
-- `src/select/`**: `Select`, `SelectMode`, `SelectToken` અને `SelectRx`, async એન્ટ્રી પોઇન્ટ અને સ્લોટ અમલીકરણ સહિત.
+- `src/select/`: `Select`, `SelectMode`, `SelectToken` અને `SelectRx`, async એન્ટ્રી પોઇન્ટ અને સ્લોટ અમલીકરણ સહિત.
 - `src/typed.rs` : `Select` નું સેમ-ટાઇપ ટાઇપ શેલ `TypedSelect` અને `TypedToken`, ટાઇપ પેરેમીટરથી કંપાઇલ-ટાઇમ પર રિસિવર ફિક્સ.
 - `src/sel_state.rs` : `Select` અને `Multiplex` માટે સહીભૂત લોક-ફ્રી આગમન બીટમેપ અને વેઇટિંગ સ્ટેટ.
 - `src/mux.rs` : વેઇટેડ બેચ ડ્રેઇનનું `Multiplex`, `Mux` અને `DEFAULT_WEIGHT`.
@@ -55,7 +55,7 @@ ${ ./bench.md }
 - `src/null.rs` : શૂન્ય-બફર ક્લોઝ બ્રોડકાસ્ટ ક્યુ `NullQueue` અને `CloseHandle`.
 - `src/wg.rs` : `WaitGroup`, `InlineWaitGroup` અને `WaitGuard`.
 - `src/stream.rs` : ટાઇમર રેસ ઓગેસિસ્ટેન્સ અને રીયુઝ-એબલ `AsyncStream`, `AsyncSink` પોલિંગ સ્ટેટ.
-- `src/rt.rs`**: `rt` લક્ષણ હેઠળનું ખાનગી મોડ્યૂલ, `TrimSpare` અને ખાલી બ્લોક પુનઃપ્રાપ્તિ હૂક પ્રદાન કરે છે, ફક્ત crate મૂળ દ્વારા `TrimSpare` નિકાસ થાય છે.
+- `src/rt.rs`: `rt` લક્ષણ હેઠળનું ખાનગી મોડ્યૂલ, `TrimSpare` અને ખાલી બ્લોક પુનઃપ્રાપ્તિ હૂક પ્રદાન કરે છે, ફક્ત crate મૂળ દ્વારા `TrimSpare` નિકાસ થાય છે.
 - `src/ui_wake.rs`: `rt` ફીચર હેઠળનો એકતરફી-એજ UI વેક-અપ ગેટ `ChanUiGate`, જે [hio_queue](https://atomgit.com/anydb/hio-core/blob/main/queue/src/lib.rs)ના `SleepGate`ને પુનઃપ્રયોજે છે.
 - `src/spin_stat.rs`: `spin-stats` ફીચર હેઠળનું થ્રેડ-લોકલ સિલેક્ટર કાઉન્ટિંગ મોડ્યુલ (`Stats`, `take` અને `record_*`).
 - `examples/basic.rs` : બ્લોકિંગ સેલેક્શન અને બ્લોકિંગ-થી-એસિન્ક્રનસનું પૂર્ણ ડેમો.
